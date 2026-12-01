@@ -260,8 +260,12 @@ changing any SQL and running `duckbill transform` replays all history.
 **Silver** (`transform/models/silver/`)
 
 - `silver_transaction_versions`: every observation of every transaction.
-- `silver_transactions`: the latest observation, typed and flagged. Spending follows
-  Monzo's `include_in_spending` flag and never counts declines or pot transfers. Refunds
+- `silver_transactions`: the latest observation, typed and flagged, from every ledger:
+  the current account, Flex and each pot's own ledger. Spending follows Monzo's
+  `include_in_spending` flag and never counts declines, pot transfers, pot interest
+  (income) or a move between two ledgers we hold, such as a Flex repayment. Both sides of
+  such a move share a `ledger_insertion_id`; `is_primary_leg` marks the side gold shows.
+  Each row that changes a pot names it (`moved_pot_id`, `pot_change_pence`). Refunds
   count as negative spending. Times are bucketed into days and months in `Europe/London`.
   Monzo's metadata is parsed into columns: subscription, direct debit mandate and
   standing order ids, trip, merchant code, split bill, shared tab, bills pot and
@@ -278,7 +282,7 @@ silver. Each row records which version produced it in `category_source`/`rules_v
 **Gold**
 
 - `gold_effective_transactions`: what each transaction counts as for you, spend, income
-  or neither. Every spending and income model builds on it. Transfers to your own
+  or neither, one row per movement of money. Every spending and income model builds on it. Transfers to your own
   accounts count as neither. Income is salary when it matches a rule in
   `transform/seeds/income_sources.csv` (add your employer there), otherwise other.
 - `gold_monthly_summary`: spend, committed spend, income (salary and other), net and
@@ -291,12 +295,13 @@ silver. Each row records which version produced it in `category_source`/`rules_v
 - `gold_daily_food_spend`, `gold_habits`: eating in vs out, and a few long-run habits.
 - `gold_daily_balance`: end-of-day balance, reconstructed backwards from the latest
   balance. The API has no balance history. `gold_pots` and `gold_daily_pot_balance` do
-  the same per pot.
+  the same per pot, from its transfers and its own ledger (card payments, interest).
 - `gold_sync_status`: freshness and coverage stats.
 
 The test `assert_history_starts_from_zero` (warn-level) checks that the reconstructed
 balance before your first transaction is £0. If it fails, history is incomplete,
 usually because the backfill ran outside Monzo's 5-minute window.
+`assert_pot_history_starts_from_zero` does the same for each open pot.
 
 ## Security
 
@@ -312,9 +317,13 @@ usually because the backfill ran outside Monzo's 5-minute window.
 
 ## Known limitations
 
-- Personal account (`uk_retail`) only. Joint accounts would need another `account_type`.
-- Pot interest is invisible to the API, so reconstructed pot history before today reads
-  slightly low.
+- The sync reads open current accounts (`uk_retail`, `uk_retail_joint`), the Flex credit
+  account (`uk_monzo_flex`) and each open pot's own ledger. Monzo's docs name neither Flex
+  nor pot ledgers: a pot's ledger id only appears as `metadata.pot_account_id` on a
+  transfer, so a pot's card payments and interest sync once a transfer has named its
+  ledger. If either stops working, the sync warns and carries on with the current account.
+- Without a `duckbill login --full`, pot and Flex history only reaches back 90 days, so
+  older pot balances (missing card payments and interest) read off.
 - If a pending payment is cancelled and drops out of the API, its last pending version
   stays in silver.
 - Webhooks need a public URL, so local syncs poll on a timer instead.

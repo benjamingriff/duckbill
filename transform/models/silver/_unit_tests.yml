@@ -59,6 +59,9 @@ unit_tests:
         rows:
           - { pot_id: pot_holiday, pot_name: Holiday, is_deleted: false }
           - { pot_id: pot_closed, pot_name: Concert tickets, is_deleted: true }
+      - input: ref('silver_accounts')
+        rows:
+          - { account_id: acc_current, account_type: uk_retail }
     expect:
       rows:
         - {
@@ -92,4 +95,223 @@ unit_tests:
             pot_name: null,
             pot_is_closed: false,
             is_pot_transfer: false,
+          }
+
+  - name: transactions_across_account_flex_and_pot_ledgers
+    model: silver_transactions
+    description: >
+      A pot transfer appears on the account and on the pot's own ledger; Flex
+      repayments appear on the account and on Flex. Both sides share a
+      ledger_insertion_id, so each is an internal transfer shown once (the
+      account's side) and never spending. A Flex repayment whose Flex side we
+      don't hold yet still counts, standing in for the purchases it paid for.
+      Card payments from a pot or from Flex count as spending; pot interest is
+      income. Every row that changes a pot says which pot and by how much.
+    given:
+      - input: ref('silver_transaction_versions')
+        rows:
+          # Money into the pot, seen from the account and from the pot.
+          - {
+              transaction_id: to_pot_account_side,
+              account_id: acc_current,
+              created_at: 2026-01-05 10:00:00+00,
+              fetched_at: 2026-01-06 00:00:00+00,
+              amount_pence: -10000,
+              scheme: uk_retail_pot,
+              pot_id: pot_weekend,
+              pot_account_id: acc_pot_weekend,
+              ledger_insertion_id: move_1,
+              include_in_spending: false,
+              is_load: false,
+            }
+          - {
+              transaction_id: to_pot_pot_side,
+              account_id: acc_pot_weekend,
+              created_at: 2026-01-05 10:00:00+00,
+              fetched_at: 2026-01-06 00:00:00+00,
+              amount_pence: 10000,
+              scheme: uk_retail_pot,
+              pot_id: pot_weekend,
+              ledger_insertion_id: move_1,
+              include_in_spending: false,
+              is_load: false,
+            }
+          # Paid with the pot's virtual card: only on the pot's ledger.
+          - {
+              transaction_id: pot_card_payment,
+              account_id: acc_pot_weekend,
+              created_at: 2026-01-06 19:00:00+00,
+              fetched_at: 2026-01-07 00:00:00+00,
+              amount_pence: -2500,
+              scheme: mastercard,
+              merchant_id: merch_cinema,
+              merchant_name: Cinema,
+              ledger_insertion_id: card_1,
+              include_in_spending: true,
+              is_load: false,
+            }
+          - {
+              transaction_id: pot_interest,
+              account_id: acc_pot_weekend,
+              created_at: 2026-01-31 06:00:00+00,
+              fetched_at: 2026-02-01 00:00:00+00,
+              amount_pence: 12,
+              scheme: pot-savings,
+              pot_id: pot_weekend,
+              ledger_insertion_id: interest_1,
+              include_in_spending: true,
+              is_load: false,
+            }
+          # A Flex repayment, seen from the account and from Flex.
+          - {
+              transaction_id: repayment_account_side,
+              account_id: acc_current,
+              created_at: 2026-01-20 09:00:00+00,
+              fetched_at: 2026-01-21 00:00:00+00,
+              amount_pence: -30000,
+              scheme: monzo_flex,
+              ledger_insertion_id: move_2,
+              include_in_spending: true,
+              is_load: false,
+            }
+          - {
+              transaction_id: repayment_flex_side,
+              account_id: acc_flex,
+              created_at: 2026-01-20 09:00:00+00,
+              fetched_at: 2026-01-21 00:00:00+00,
+              amount_pence: 30000,
+              scheme: monzo_flex,
+              ledger_insertion_id: move_2,
+              include_in_spending: true,
+              is_load: false,
+            }
+          # An older repayment from before the Flex history we hold.
+          - {
+              transaction_id: old_repayment,
+              account_id: acc_current,
+              created_at: 2025-06-20 09:00:00+00,
+              fetched_at: 2026-01-21 00:00:00+00,
+              amount_pence: -15000,
+              scheme: monzo_flex,
+              ledger_insertion_id: move_old,
+              include_in_spending: true,
+              is_load: false,
+            }
+          - {
+              transaction_id: flex_card_payment,
+              account_id: acc_flex,
+              created_at: 2026-01-10 12:00:00+00,
+              fetched_at: 2026-01-11 00:00:00+00,
+              amount_pence: -30000,
+              scheme: mastercard,
+              merchant_id: merch_shop,
+              merchant_name: Shop,
+              ledger_insertion_id: card_2,
+              include_in_spending: true,
+              is_load: false,
+            }
+      - input: ref('silver_pot_names')
+        rows:
+          - { pot_id: pot_weekend, pot_name: Weekend, is_deleted: false }
+      - input: ref('silver_accounts')
+        rows:
+          - { account_id: acc_current, account_type: uk_retail }
+          - { account_id: acc_flex, account_type: uk_monzo_flex }
+    expect:
+      rows:
+        - {
+            transaction_id: to_pot_account_side,
+            ledger_pot_id: null,
+            home_account_id: acc_current,
+            is_pot_transfer: true,
+            is_internal_transfer: true,
+            is_primary_leg: true,
+            counts_as_spending: false,
+            income_pence: 0,
+            moved_pot_id: pot_weekend,
+            pot_change_pence: 10000,
+          }
+        - {
+            transaction_id: to_pot_pot_side,
+            ledger_pot_id: pot_weekend,
+            home_account_id: acc_current,
+            is_pot_transfer: true,
+            is_internal_transfer: true,
+            is_primary_leg: false,
+            counts_as_spending: false,
+            income_pence: 0,
+            moved_pot_id: null,
+            pot_change_pence: 0,
+          }
+        - {
+            transaction_id: pot_card_payment,
+            ledger_pot_id: pot_weekend,
+            home_account_id: acc_current,
+            is_pot_transfer: false,
+            is_internal_transfer: false,
+            is_primary_leg: true,
+            counts_as_spending: true,
+            income_pence: 0,
+            moved_pot_id: pot_weekend,
+            pot_change_pence: -2500,
+          }
+        - {
+            transaction_id: pot_interest,
+            ledger_pot_id: pot_weekend,
+            home_account_id: acc_current,
+            is_pot_transfer: false,
+            is_internal_transfer: false,
+            is_primary_leg: true,
+            counts_as_spending: false,
+            income_pence: 12,
+            moved_pot_id: pot_weekend,
+            pot_change_pence: 12,
+          }
+        - {
+            transaction_id: repayment_account_side,
+            ledger_pot_id: null,
+            home_account_id: acc_current,
+            is_pot_transfer: false,
+            is_internal_transfer: true,
+            is_primary_leg: true,
+            counts_as_spending: false,
+            income_pence: 0,
+            moved_pot_id: null,
+            pot_change_pence: 0,
+          }
+        - {
+            transaction_id: repayment_flex_side,
+            ledger_pot_id: null,
+            home_account_id: acc_flex,
+            is_pot_transfer: false,
+            is_internal_transfer: true,
+            is_primary_leg: false,
+            counts_as_spending: false,
+            income_pence: 0,
+            moved_pot_id: null,
+            pot_change_pence: 0,
+          }
+        - {
+            transaction_id: old_repayment,
+            ledger_pot_id: null,
+            home_account_id: acc_current,
+            is_pot_transfer: false,
+            is_internal_transfer: false,
+            is_primary_leg: true,
+            counts_as_spending: true,
+            income_pence: 0,
+            moved_pot_id: null,
+            pot_change_pence: 0,
+          }
+        - {
+            transaction_id: flex_card_payment,
+            ledger_pot_id: null,
+            home_account_id: acc_flex,
+            is_pot_transfer: false,
+            is_internal_transfer: false,
+            is_primary_leg: true,
+            counts_as_spending: true,
+            income_pence: 0,
+            moved_pot_id: null,
+            pot_change_pence: 0,
           }

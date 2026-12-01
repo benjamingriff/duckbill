@@ -1,9 +1,12 @@
 -- End-of-day balance per open pot, reconstructed backwards from its latest
 -- balance the same way gold_daily_balance does for accounts: balance(d) =
--- current balance - net of the pot's movements after d. Movements are pot
--- transfers (pot_id) and payments a bills pot made itself (bills_pot_id).
--- Interest, and money a pot got some other way the API doesn't show, isn't
--- visible, so older values of those pots read low.
+-- current balance - net of the pot's movements after d. Movements are every
+-- row that changes the pot (silver's moved_pot_id): transfers seen from the
+-- account's side, and the rest of the pot's own ledger: card payments made
+-- from the pot, interest, and moves between pots. Before the pot ledger
+-- history we hold starts (the sync only reaches back 90 days without a
+-- `duckbill login --full`), card payments and interest are missing, so older
+-- values of those pots read off.
 
 with pots as (
     select
@@ -26,14 +29,9 @@ with pots as (
 ),
 
 movements as (
-    -- Money out of the account into a pot is money into the pot.
-    select pot_id, transaction_date as day, -amount_pence as net_pence
+    select moved_pot_id as pot_id, transaction_date as day, pot_change_pence as net_pence
     from {{ ref('silver_transactions') }}
-    where not is_declined and pot_id is not null
-    union all
-    select bills_pot_id, transaction_date, amount_pence
-    from {{ ref('silver_transactions') }}
-    where not is_declined and bills_pot_id is not null
+    where moved_pot_id is not null
 ),
 
 daily as (

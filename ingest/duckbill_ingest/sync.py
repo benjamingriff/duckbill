@@ -13,6 +13,20 @@ approves access in the app; after that, only the last 90 days. So:
   is a full backfill.
 * `backfill` (`login --full`) pages from the account's creation date.
 
+Each run reads three kinds of ledger, each with its own checkpoint:
+
+* current accounts (`uk_retail`, `uk_retail_joint`), plus a balance and pots
+  snapshot of each;
+* the Flex credit account (`uk_monzo_flex`), where Flex card payments live;
+* each open pot's own ledger, where card payments made from the pot, interest
+  and the pot's side of every transfer live. The API doesn't document pot
+  ledgers: their account id only appears as `metadata.pot_account_id` on the
+  current account's side of a transfer, so the sync remembers each pot's ledger
+  id once a transfer has named it.
+
+Flex and pot ledgers are extras: one that fails becomes a warning, and the
+current account still syncs.
+
 Monzo rejects (HTTP 400) list requests spanning more than ~1 year, so history
 is walked in bounded `since`/`before` windows, paging by transaction id within
 each window.
@@ -26,6 +40,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
+
 from .auth import ReauthRequired
 from .client import PAGE_LIMIT, InsufficientPermissions, MonzoClient
 from .raw import RawWriter, iso, new_run_id
@@ -37,12 +53,17 @@ WINDOW_DAYS = 180  # well inside Monzo's ~1 year per-request limit
 EARLIEST = datetime(2015, 1, 1, tzinfo=UTC)
 STATE_KEY = "state/sync_state.json"
 MODES = ("incremental", "catchup", "backfill")
+CURRENT_ACCOUNT_TYPES = ("uk_retail", "uk_retail_joint")
+FLEX_ACCOUNT_TYPE = "uk_monzo_flex"
+# Sync state key for {pot_id: pot ledger account id}. Account ids start acc_.
+POT_LEDGERS = "pot_ledgers"
 
 
 @dataclass
 class SyncResult:
     run_id: str
-    accounts: int
+    accounts: int  # current and Flex accounts synced
+    pots: int  # pot ledgers synced
     transactions: int
     warnings: list[str]
 
@@ -70,11 +91,13 @@ def fetch_transactions(
     account_id: str,
     since: datetime,
     until: datetime,
+    pot_ledgers: dict[str, str] | None = None,
 ) -> int:
     """Walk [since, until) in bounded windows, writing each page verbatim.
 
     Windows overlap by a second so a transaction stamped exactly on a boundary
     can't fall between them; silver deduplicates the overlap. Returns rows seen.
+    Pot transfers that name their pot's ledger are added to `pot_ledgers`.
     """
     seen = 0
     window_start = since
@@ -88,6 +111,8 @@ def fetch_transactions(
             writer.write("transactions", _params(params, account_id), body)
             page = body.get("transactions", [])
             seen += len(page)
+            if pot_ledgers is not None:
+                pot_ledgers.update(_pot_ledgers_in(page))
             if len(page) < PAGE_LIMIT:
                 break
             cursor = page[-1]["id"]
@@ -97,9 +122,24 @@ def fetch_transactions(
     return seen
 
 
-def snapshot_account(client: MonzoClient, writer: RawWriter, account_id: str) -> None:
+def _pot_ledgers_in(page: list[dict[str, Any]]) -> dict[str, str]:
+    """{pot_id: pot ledger account id} from the transfers in a page that name one."""
+    found = {}
+    for tx in page:
+        metadata = tx.get("metadata") or {}
+        if metadata.get("pot_id") and metadata.get("pot_account_id"):
+            found[metadata["pot_id"]] = metadata["pot_account_id"]
+    return found
+
+
+def snapshot_account(
+    client: MonzoClient, writer: RawWriter, account_id: str
+) -> list[dict[str, Any]]:
+    """Write a current account's balance and pots. Returns its open pots."""
     writer.write("balance", {"account_id": account_id}, client.balance(account_id))
-    writer.write("pots", {"current_account_id": account_id}, client.pots(account_id))
+    pots = client.pots(account_id)
+    writer.write("pots", {"current_account_id": account_id}, pots)
+    return [p for p in pots.get("pots", []) if not p.get("deleted")]
 
 
 def run(
@@ -114,36 +154,68 @@ def run(
         raise ValueError(mode)
     now = datetime.now(UTC)
     state = load_state(store)
+    pot_ledgers: dict[str, str] = state.setdefault(POT_LEDGERS, {})
     warnings: list[str] = []
     run_id = new_run_id(now)
     total = 0
 
+    def sync_ledger(ledger: dict[str, Any]) -> int:
+        """Read one ledger's transactions since its checkpoint, then move the checkpoint."""
+        ledger_id = ledger["id"]
+        since, full, warning = transactions_since(
+            mode, ledger, state.get(ledger_id), now, lookback_days
+        )
+        if warning:
+            warnings.append(f"{ledger_id}: {warning}")
+        print(f"  {ledger_id}: transactions since {iso(since)}")
+        # A day past now so nothing created during the run is cut off.
+        until = now + timedelta(days=1)
+        seen = fetch_transactions(client, writer, ledger_id, since, until, pot_ledgers)
+        entry = state.setdefault(ledger_id, {})
+        entry["last_sync_at"] = iso(now)
+        if full:
+            entry["last_backfill_at"] = iso(now)
+        return seen
+
+    def sync_extra(ledger: dict[str, Any], what: str) -> bool:
+        """Sync a Flex or pot ledger; a failure becomes a warning, not a failed run."""
+        nonlocal total
+        try:
+            total += sync_ledger(ledger)
+        except (ReauthRequired, InsufficientPermissions, httpx.HTTPStatusError) as exc:
+            warnings.append(f"{what} {ledger['id']} not synced: {exc}")
+            return False
+        return True
+
     with RawWriter(store, run_id) as writer:
         accounts_payload = accounts_payload or client.accounts()
-        writer.write("accounts", {"account_type": "uk_retail"}, accounts_payload)
+        writer.write("accounts", {}, accounts_payload)
         accounts = open_accounts(accounts_payload)
-        if not accounts:
-            warnings.append("no open uk_retail accounts found")
+        current = [a for a in accounts if a.get("type") in CURRENT_ACCOUNT_TYPES]
+        flex = [a for a in accounts if a.get("type") == FLEX_ACCOUNT_TYPE]
+        if not current:
+            warnings.append("no open current account found")
 
-        for account in accounts:
-            account_id = account["id"]
-            since, full, warning = transactions_since(
-                mode, account, state.get(account_id), now, lookback_days
-            )
-            if warning:
-                warnings.append(warning)
-            print(f"  {account_id}: transactions since {iso(since)}")
-            # A day past now so nothing created during the run is cut off.
-            until = now + timedelta(days=1)
-            total += fetch_transactions(client, writer, account_id, since, until)
-            snapshot_account(client, writer, account_id)
-            entry = state.setdefault(account_id, {})
-            entry["last_sync_at"] = iso(now)
-            if full:
-                entry["last_backfill_at"] = iso(now)
+        pots: list[dict[str, Any]] = []
+        for account in current:
+            total += sync_ledger(account)
+            pots += snapshot_account(client, writer, account["id"])
+        synced_flex = sum(sync_extra(account, "Flex account") for account in flex)
+
+        synced_pots = 0
+        for pot in pots:
+            ledger_id = pot_ledgers.get(pot["id"])
+            if not ledger_id:
+                warnings.append(
+                    f"pot {pot['id']}: its ledger isn't known until a transfer names it, "
+                    "so its card payments and interest aren't synced yet"
+                )
+                continue
+            # A pot ledger is read like an account opened when the pot was.
+            synced_pots += sync_extra({"id": ledger_id, "created": pot.get("created")}, "pot")
 
     store.put(STATE_KEY, json.dumps(state, indent=2).encode())
-    return SyncResult(run_id, len(accounts), total, warnings)
+    return SyncResult(run_id, len(current) + synced_flex, synced_pots, total, warnings)
 
 
 def transactions_since(
@@ -180,6 +252,8 @@ def _incremental_since(
             )
         since = min(since, last - timedelta(days=lookback_days))
     else:
+        # A ledger seen for the first time: read all the history Monzo still serves.
+        since = floor
         warning = "no previous sync recorded; run `duckbill login --full` to backfill full history"
     return max(since, floor), warning
 
@@ -193,6 +267,7 @@ def _params(params: list[tuple[str, str]], account_id: str) -> dict[str, Any]:
 
 
 def load_state(store: Store) -> dict[str, Any]:
-    """Per-account `last_sync_at` / `last_backfill_at`, keyed by account id."""
+    """Per-ledger `last_sync_at` / `last_backfill_at`, keyed by account id, plus
+    the pot ledger ids under `pot_ledgers`."""
     data = store.get(STATE_KEY)
     return json.loads(data) if data else {}

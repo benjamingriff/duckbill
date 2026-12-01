@@ -25,7 +25,7 @@ models:
   - name: silver_pots
     description: >
       Pots as of the latest fetch. goal_pence is the pot's goal, where it has one;
-      is_bills_pot marks pots that pay bills.
+      available_for_bills is Monzo's flag for pots that could pay bills (most can).
     columns:
       - name: pot_id
         data_tests: [unique, not_null]

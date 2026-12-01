@@ -3,10 +3,11 @@ import json
 import stat
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from duckbill_ingest import sync
 from duckbill_ingest.auth import FileTokenStore, ReauthRequired, Token
-from duckbill_ingest.client import PAGE_LIMIT
+from duckbill_ingest.client import PAGE_LIMIT, InsufficientPermissions
 from duckbill_ingest.raw import RawWriter, iso, missing_endpoints
 from duckbill_ingest.storage import LocalStore
 
@@ -33,9 +34,11 @@ def test_incremental_since_clamps_only_the_lookback_to_api_history():
     assert warning is None
 
 
-def test_incremental_since_without_state_warns_about_backfill():
+def test_incremental_since_without_state_reads_all_the_history_monzo_serves():
+    # A ledger seen for the first time (a new pot, Flex) gets every day still
+    # readable, not just the lookback, and a nudge to backfill the rest.
     since, warning = sync._incremental_since(None, NOW, 14)
-    assert since == NOW - timedelta(days=14)
+    assert since == NOW - timedelta(days=sync.API_HISTORY_DAYS)
     assert "backfill" in warning
 
 
@@ -149,3 +152,93 @@ def test_raw_files_are_only_published_on_close(tmp_path):
     folder = next((tmp_path / "raw" / "monzo" / "balance").iterdir())
     assert [p.name for p in folder.iterdir()] == ["run1.jsonl.gz"]
     assert "balance" not in missing_endpoints(store)
+
+
+class FakeMonzo:
+    """A current account with pots, a Flex account and a closed account. One
+    transfer names pot_a's ledger; pot_b's ledger is never named."""
+
+    def __init__(self, failing=()):
+        self.failing = set(failing)
+        self.failing_error: Exception = RuntimeError("unused")
+        self.read = []
+        transfer = {
+            "id": "tx_transfer",
+            "created": iso(NOW - timedelta(days=2)),
+            "metadata": {"pot_id": "pot_a", "pot_account_id": "acc_pot_a"},
+        }
+        self.transactions = {"acc_current": [transfer], "acc_flex": [], "acc_pot_a": []}
+
+    def accounts(self):
+        return {
+            "accounts": [
+                {"id": "acc_current", "type": "uk_retail", "created": "2017-09-20T10:00:00Z"},
+                {"id": "acc_flex", "type": "uk_monzo_flex", "created": "2024-04-01T10:00:00Z"},
+                {"id": "acc_prepaid", "type": "uk_prepaid", "closed": True},
+            ]
+        }
+
+    def balance(self, account_id):
+        return {"balance": 100}
+
+    def pots(self, account_id):
+        pot = {"created": "2020-01-01T00:00:00Z"}
+        return {
+            "pots": [
+                dict(pot, id="pot_a"),
+                dict(pot, id="pot_b"),
+                dict(pot, id="pot_c", deleted=True),
+            ]
+        }
+
+    def transactions_page(self, account_id, since, before=None):
+        self.read.append(account_id)
+        if account_id in self.failing:
+            raise self.failing_error
+        params = [("account_id", account_id), ("since", since), ("before", before)]
+        return params, {"transactions": self.transactions[account_id]}
+
+
+def test_run_syncs_the_account_flex_and_each_named_pot_ledger(tmp_path):
+    store = LocalStore(tmp_path)
+    client = FakeMonzo()
+    result = sync.run(store, client, mode="incremental")
+
+    assert sorted(set(client.read)) == ["acc_current", "acc_flex", "acc_pot_a"]
+    assert (result.accounts, result.pots) == (2, 1)
+    assert any("pot_b" in w for w in result.warnings)
+    state = sync.load_state(store)
+    assert state[sync.POT_LEDGERS] == {"pot_a": "acc_pot_a"}
+    assert {"acc_current", "acc_flex", "acc_pot_a"} <= state.keys()
+
+    # The next run remembers pot_a's ledger without a transfer naming it again.
+    client = FakeMonzo()
+    client.transactions["acc_current"] = []
+    result = sync.run(store, client, mode="incremental")
+    assert "acc_pot_a" in client.read
+    assert result.pots == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        InsufficientPermissions("forbidden.insufficient_permissions"),
+        httpx.HTTPStatusError(
+            "404", request=httpx.Request("GET", "/"), response=httpx.Response(404)
+        ),
+    ],
+)
+def test_a_failing_pot_or_flex_ledger_is_a_warning_not_a_failed_sync(tmp_path, error):
+    # Pot ledgers aren't in Monzo's docs and could stop working; the current
+    # account must still sync, and the failed ledger's checkpoint must not move.
+    store = LocalStore(tmp_path)
+    client = FakeMonzo(failing={"acc_pot_a", "acc_flex"})
+    client.failing_error = error
+    result = sync.run(store, client, mode="incremental")
+
+    assert (result.accounts, result.pots) == (1, 0)
+    assert sum("not synced" in w for w in result.warnings) == 2
+    state = sync.load_state(store)
+    assert "acc_current" in state
+    assert "acc_pot_a" not in state and "acc_flex" not in state
+    assert missing_endpoints(store) == []

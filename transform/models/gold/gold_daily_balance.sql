@@ -1,7 +1,7 @@
 -- End-of-day balance per account, reconstructed backwards from the latest
 -- balance snapshot: balance(d) = current balance - net of everything after d.
--- Pot totals are reconstructed the same way from pot transfers (interest
--- earned inside pots is not visible to the API, so older pot values drift).
+-- Pot totals are reconstructed the same way from every pot movement, as in
+-- gold_daily_pot_balance, so they drift before the pot ledger history starts.
 
 with current_balance as (
     select account_id, balance_pence
@@ -17,11 +17,12 @@ current_pots as (
 ),
 
 daily as (
+    -- A pot's own ledger counts towards the account the pot belongs to.
     select
-        account_id,
+        home_account_id as account_id,
         transaction_date as day,
-        sum(amount_pence)                                              as net_pence,
-        sum(case when is_pot_transfer then -amount_pence else 0 end)  as to_pots_pence
+        coalesce(sum(amount_pence) filter (where ledger_pot_id is null), 0) as net_pence,
+        sum(pot_change_pence)                                               as to_pots_pence
     from {{ ref('silver_transactions') }}
     where not is_declined
     group by 1, 2

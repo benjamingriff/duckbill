@@ -54,8 +54,11 @@ class MonzoClient:
     def whoami(self) -> dict[str, Any]:
         return self.get("/ping/whoami")
 
-    def accounts(self, account_type: str = "uk_retail") -> dict[str, Any]:
-        return self.get("/accounts", [("account_type", account_type)])
+    def accounts(self) -> dict[str, Any]:
+        """Every account, open or closed, of every type. The docs only name
+        uk_retail and uk_retail_joint, but the unfiltered list also has the
+        Flex credit account (uk_monzo_flex)."""
+        return self.get("/accounts")
 
     def balance(self, account_id: str) -> dict[str, Any]:
         return self.get("/balance", [("account_id", account_id)])

@@ -3,6 +3,9 @@ version: 2
 unit_tests:
   - name: effective_transactions_drop_transfers_to_self_and_name_salary
     model: gold_effective_transactions
+    description: >
+      Transfers to yourself count as neither spend nor income, salary is named, and
+      a move between two ledgers we hold shows once (the second side is dropped).
     given:
       - input: ref('silver_transactions')
         rows:
@@ -13,6 +16,7 @@ unit_tests:
               income_pence: 0,
               is_to_self: true,
               is_declined: false,
+              is_primary_leg: true,
               transaction_date: 2026-01-05,
             }
           - {
@@ -22,6 +26,7 @@ unit_tests:
               income_pence: 0,
               is_to_self: false,
               is_declined: false,
+              is_primary_leg: true,
               transaction_date: 2026-01-05,
               mcc: "5814",
             }
@@ -32,6 +37,7 @@ unit_tests:
               income_pence: 0,
               is_to_self: false,
               is_declined: false,
+              is_primary_leg: true,
               transaction_date: 2026-01-05,
               mcc: "5812",
             }
@@ -42,6 +48,7 @@ unit_tests:
               income_pence: 300000,
               is_to_self: false,
               is_declined: false,
+              is_primary_leg: true,
               transaction_date: 2026-01-25,
               counterparty_name: "Acme LTD",
             }
@@ -52,8 +59,20 @@ unit_tests:
               income_pence: 2000,
               is_to_self: false,
               is_declined: false,
+              is_primary_leg: true,
               transaction_date: 2026-01-26,
               counterparty_name: "A friend",
+            }
+          # The Flex side of a repayment also seen on the current account.
+          - {
+              transaction_id: flex_side_of_repayment,
+              amount_pence: 20000,
+              counts_as_spending: false,
+              income_pence: 0,
+              is_to_self: false,
+              is_declined: false,
+              is_primary_leg: false,
+              transaction_date: 2026-01-27,
             }
       - input: ref('income_sources')
         rows:
@@ -65,6 +84,7 @@ unit_tests:
           - { transaction_id: dinner, category: eating_out }
           - { transaction_id: salary, category: income }
           - { transaction_id: gift, category: income }
+          - { transaction_id: flex_side_of_repayment, category: transfers }
       - input: ref('enrich_categories')
         rows:
           - { category: transfers }
