@@ -226,6 +226,7 @@ def test_run_syncs_the_account_flex_and_each_named_pot_ledger(tmp_path):
         httpx.HTTPStatusError(
             "404", request=httpx.Request("GET", "/"), response=httpx.Response(404)
         ),
+        httpx.ReadTimeout("timed out"),
     ],
 )
 def test_a_failing_pot_or_flex_ledger_is_a_warning_not_a_failed_sync(tmp_path, error):
@@ -242,3 +243,20 @@ def test_a_failing_pot_or_flex_ledger_is_a_warning_not_a_failed_sync(tmp_path, e
     assert "acc_current" in state
     assert "acc_pot_a" not in state and "acc_flex" not in state
     assert missing_endpoints(store) == []
+
+
+def test_an_upgraded_sync_finds_pot_ledgers_named_only_in_raw(tmp_path):
+    # State from before pot ledgers: the transfer naming pot_a's ledger is in
+    # raw but outside the lookback, and no new transfer names it.
+    store = LocalStore(tmp_path)
+    with RawWriter(store, "old_run") as writer:
+        writer.write("transactions", {}, {"transactions": FakeMonzo().transactions["acc_current"]})
+    store.put(sync.STATE_KEY, json.dumps({"acc_current": {"last_sync_at": iso(NOW)}}).encode())
+    client = FakeMonzo()
+    client.transactions["acc_current"] = []
+
+    result = sync.run(store, client, mode="incremental")
+
+    assert "acc_pot_a" in client.read
+    assert result.pots == 1
+    assert sync.load_state(store)[sync.POT_LEDGERS] == {"pot_a": "acc_pot_a"}

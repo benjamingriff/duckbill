@@ -34,7 +34,9 @@ pot_ledgers as (
         any_value(pot_id)      as ledger_pot_id,
         any_value(account_id)  as home_account_id
     from {{ ref('silver_transaction_versions') }}
-    where pot_account_id is not null and pot_id is not null
+    -- The pot's own side of a transfer names its ledger too; only the
+    -- account's side says whose pot it is.
+    where pot_account_id is not null and pot_id is not null and account_id <> pot_account_id
     group by 1
 ),
 

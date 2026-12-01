@@ -34,6 +34,7 @@ each window.
 
 from __future__ import annotations
 
+import gzip
 import json
 import time
 from dataclasses import dataclass
@@ -132,6 +133,17 @@ def _pot_ledgers_in(page: list[dict[str, Any]]) -> dict[str, str]:
     return found
 
 
+def _pot_ledgers_in_raw(store: Store) -> dict[str, str]:
+    """Every pot ledger named by a transfer already in raw. Read once, when the
+    sync state predates pot ledgers, so a pot without a recent transfer is found."""
+    found: dict[str, str] = {}
+    for key in store.keys("raw/monzo/transactions/"):
+        data = store.get(key) if key.endswith(".jsonl.gz") else None
+        for line in gzip.decompress(data).splitlines() if data else []:
+            found.update(_pot_ledgers_in(json.loads(line)["payload"].get("transactions", [])))
+    return found
+
+
 def snapshot_account(
     client: MonzoClient, writer: RawWriter, account_id: str
 ) -> list[dict[str, Any]]:
@@ -154,7 +166,9 @@ def run(
         raise ValueError(mode)
     now = datetime.now(UTC)
     state = load_state(store)
-    pot_ledgers: dict[str, str] = state.setdefault(POT_LEDGERS, {})
+    if POT_LEDGERS not in state:
+        state[POT_LEDGERS] = _pot_ledgers_in_raw(store)
+    pot_ledgers: dict[str, str] = state[POT_LEDGERS]
     warnings: list[str] = []
     run_id = new_run_id(now)
     total = 0
@@ -182,7 +196,7 @@ def run(
         nonlocal total
         try:
             total += sync_ledger(ledger)
-        except (ReauthRequired, InsufficientPermissions, httpx.HTTPStatusError) as exc:
+        except (ReauthRequired, InsufficientPermissions, httpx.HTTPError) as exc:
             warnings.append(f"{what} {ledger['id']} not synced: {exc}")
             return False
         return True

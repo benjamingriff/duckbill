@@ -132,6 +132,8 @@ unit_tests:
               amount_pence: 10000,
               scheme: uk_retail_pot,
               pot_id: pot_weekend,
+              # Monzo names the ledger on the pot's side too.
+              pot_account_id: acc_pot_weekend,
               ledger_insertion_id: move_1,
               include_in_spending: false,
               is_load: false,
