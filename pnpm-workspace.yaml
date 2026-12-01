@@ -5,3 +5,7 @@ minimumReleaseAgeExclude:
   - "@clerk/backend@3.31.2"
   - "@clerk/shared@4.48.1"
   - "@clerk/react@6.19.2"
+overrides:
+  # GHSA-ghv9-86vm-4v8m, through @modelcontextprotocol/sdk. Drop once the sdk
+  # requires cross-spawn ^7.1.0 itself.
+  cross-spawn@<7.1.0: ^7.1.1
