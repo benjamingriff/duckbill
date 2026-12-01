@@ -251,7 +251,9 @@ def test_an_upgraded_sync_finds_pot_ledgers_named_only_in_raw(tmp_path):
     store = LocalStore(tmp_path)
     with RawWriter(store, "old_run") as writer:
         writer.write("transactions", {}, {"transactions": FakeMonzo().transactions["acc_current"]})
-    store.put(sync.STATE_KEY, json.dumps({"acc_current": {"last_sync_at": iso(NOW)}}).encode())
+    # sync.run reads the clock, so the checkpoint must be recent by the clock too.
+    last_sync = iso(datetime.now(UTC))
+    store.put(sync.STATE_KEY, json.dumps({"acc_current": {"last_sync_at": last_sync}}).encode())
     client = FakeMonzo()
     client.transactions["acc_current"] = []
 

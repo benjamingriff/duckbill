@@ -168,6 +168,8 @@ def run(
     state = load_state(store)
     if POT_LEDGERS not in state:
         state[POT_LEDGERS] = _pot_ledgers_in_raw(store)
+        # Saved now, so a run that fails later doesn't scan raw again.
+        store.put(STATE_KEY, json.dumps(state, indent=2).encode())
     pot_ledgers: dict[str, str] = state[POT_LEDGERS]
     warnings: list[str] = []
     run_id = new_run_id(now)
