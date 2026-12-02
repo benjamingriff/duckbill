@@ -109,7 +109,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def _report(result: sync.SyncResult) -> None:
     print(
-        f"Run {result.run_id}: {result.accounts} account(s), "
+        f"Run {result.run_id}: {result.accounts} account(s), {result.pots} pot(s), "
         f"{result.transactions} transaction rows fetched"
     )
     for warning in result.warnings:

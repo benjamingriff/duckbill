@@ -20,7 +20,8 @@ pots as (
         transaction_month as month,
         sum(-amount_pence) as saved_to_pots_pence
     from {{ ref('silver_transactions') }}
-    where not is_declined and is_pot_transfer
+    -- Seen from the account's side; a pot's own ledger has the other side.
+    where not is_declined and is_pot_transfer and ledger_pot_id is null
     group by 1
 )
 

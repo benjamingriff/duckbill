@@ -1,5 +1,6 @@
--- Every settled or pending transaction (declines aside) with what it counts
--- as for you: spend, income or neither. Every gold spending and income model
+-- Every settled or pending transaction (declines aside) on the current
+-- account, Flex and pots, with what it counts as for you: spend, income or
+-- neither. Every gold spending and income model
 -- is built on this one, so Overview, Transactions and Insights always agree.
 --
 -- Phase 1: spending is silver's, minus transfers to yourself (Monzo counts
@@ -13,7 +14,9 @@ with tx as (
         not t.is_to_self and t.counts_as_spending           as counts,
         case when t.is_to_self then 0 else t.income_pence end as income
     from {{ ref('silver_transactions') }} as t
-    where not t.is_declined
+    -- One row per movement of money: a move between two ledgers we hold
+    -- shows once, from the current account's side.
+    where not t.is_declined and t.is_primary_leg
 ),
 
 matched as (

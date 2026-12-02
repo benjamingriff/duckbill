@@ -88,6 +88,7 @@ def ingest_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     summary = {
         "run_id": result.run_id,
         "accounts": result.accounts,
+        "pots": result.pots,
         "transactions": result.transactions,
         "warnings": result.warnings,
     }

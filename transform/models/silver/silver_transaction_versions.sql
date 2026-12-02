@@ -37,8 +37,15 @@ select
     (tx ->> 'include_in_spending')::boolean             as include_in_spending,
     coalesce((tx ->> 'amount_is_pending')::boolean, false) as amount_is_pending,
     tx -> 'metadata' ->> 'pot_id'                       as pot_id,
-    -- A payment the bills pot made directly: the money leaves that pot.
+    -- On the account's side of a pot transfer: the pot's own ledger, an
+    -- account of its own (undocumented). Card payments from the pot live there.
+    tx -> 'metadata' ->> 'pot_account_id'               as pot_account_id,
+    -- A bill the bills pot paid for. Monzo first moves the money from the pot
+    -- to the account (a pot transfer), then the bill leaves the account.
     tx -> 'metadata' ->> 'bills_pot_id'                 as bills_pot_id,
+    -- Shared by both sides of a move between two of your own ledgers: a pot
+    -- transfer seen from the account and from the pot, or a Flex repayment.
+    tx -> 'metadata' ->> 'ledger_insertion_id'          as ledger_insertion_id,
     -- Monzo's own detection: subscriptions, direct debit mandates, standing
     -- order series, trips, split bills and shared tabs. All optional.
     tx -> 'metadata' ->> 'subscription_id'              as subscription_id,

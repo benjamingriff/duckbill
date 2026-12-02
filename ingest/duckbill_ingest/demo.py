@@ -7,8 +7,15 @@ changed amount. That exercises the "latest version wins" logic in silver.
 
 It also carries the metadata the gold models read: subscription, mandate and
 standing order ids, merchant codes, a trip each June, split bills, transfers
-to yourself, a custom category, and three pots: a savings pot, one with a goal,
-and one since closed, which Monzo still lists with deleted: true.
+to yourself, a custom category, and five pots: a savings pot that earns
+interest, one with a goal, one since closed (which Monzo still lists with
+deleted: true), a weekend pot spent with its own virtual card, and a bills pot
+that pays the energy bill.
+
+Like the real sync, it holds every ledger: the current account, a Flex credit
+account that takes the bigger online orders and is repaid monthly, and each
+open pot's own ledger. A pot transfer and a Flex repayment appear on both of
+their ledgers, sharing a ledger_insertion_id.
 """
 
 from __future__ import annotations
@@ -28,6 +35,17 @@ USER_ID = "user_demo000000000000001"
 POT_ID = "pot_demo0000000000000001"  # Rainy day, a savings pot with no goal
 HOLIDAY_POT_ID = "pot_demo0000000000000002"  # with a goal
 CLOSED_POT_ID = "pot_demo0000000000000003"  # Concert tickets, emptied and closed long ago
+WEEKEND_POT_ID = "pot_demo0000000000000004"  # spent from with the pot's virtual card
+BILLS_POT_ID = "pot_demo0000000000000005"  # pays the energy bill
+FLEX_ACCOUNT_ID = "acc_demo0000000000000002"
+# Each open pot's own ledger. The closed pot's was never synced.
+POT_LEDGERS = {
+    POT_ID: "acc_demo0000000000000011",
+    HOLIDAY_POT_ID: "acc_demo0000000000000012",
+    WEEKEND_POT_ID: "acc_demo0000000000000014",
+    BILLS_POT_ID: "acc_demo0000000000000015",
+}
+FLEX_DAYS = 300  # how long ago the Flex account opened
 CUSTOM_CATEGORY = "category_0000DemoClimbing"
 
 
@@ -126,11 +144,18 @@ class _Builder:
         tx["metadata"].update(metadata or {})
         return self._add(tx)
 
-    def pot(self, at: datetime, amount: int, pot_id: str = POT_ID) -> dict[str, Any]:
+    def pot(
+        self, at: datetime, amount: int, pot_id: str = POT_ID, trigger: str = "user"
+    ) -> dict[str, Any]:
         tx = self._base(at, amount, pot_id, "savings", "uk_retail_pot")
-        tx["metadata"] = {"pot_id": pot_id, "trigger": "user"}
+        tx["metadata"] = {"pot_id": pot_id, "trigger": trigger}
         tx["include_in_spending"] = False
         return self._add(tx)
+
+    def ledger_id(self) -> str:
+        """A ledger_insertion_id, from its own counter so transaction ids don't shift."""
+        self._ledger_seq = getattr(self, "_ledger_seq", 0) + 1
+        return f"ledger_demo{self._ledger_seq:018d}"
 
     def _base(self, at: datetime, amount: int, desc: str, category: str, scheme: str) -> dict:
         settled = at + timedelta(days=1, hours=self.rng.randint(0, 20))
@@ -300,9 +325,135 @@ def generate(now: datetime, months: int = 26, seed: int = 7) -> list[dict[str, A
     b.pot(concert + timedelta(hours=9), -8_000, CLOSED_POT_ID)
     b.pot(concert + timedelta(hours=18), 8_000, CLOSED_POT_ID)
 
+    # The other ledgers, after everything above and from their own random
+    # draws, so the current account's rows stay as they were.
+    b.rng = random.Random(seed + 1)
+    _add_bills_pot(b, start, now)
+    _add_weekend_pot(b, start, now, by_name)
+    _add_flex(b, now, by_name)
+    _mirror_pot_transfers(b)
+    _add_interest(b, start, now)
+
     b.rows = [r for r in b.rows if r["created"] <= iso(now)]
     b.rows.sort(key=lambda r: r["created"])
     return b.rows
+
+
+def _months(start: datetime, now: datetime, day: int, hour: int) -> list[datetime]:
+    """That day and hour of every month from start until now."""
+    out, at = [], start.replace(day=day, hour=hour)
+    while at <= now:
+        if at >= start:
+            out.append(at)
+        at = (at.replace(day=1) + timedelta(days=32)).replace(day=day)
+    return out
+
+
+def _pot_balance(b: _Builder, pot_id: str, before: datetime) -> int:
+    """A pot's balance just before `before`, from the account's side of its transfers
+    and the rest of its own ledger."""
+    ledger = POT_LEDGERS.get(pot_id)
+    total = 0
+    for r in b.rows:
+        if r["created"] >= iso(before):
+            continue
+        if r["account_id"] == ACCOUNT_ID and r["metadata"].get("pot_id") == pot_id:
+            total -= r["amount"]
+        elif r["account_id"] == ledger and r["scheme"] != "uk_retail_pot":
+            total += r["amount"]
+    return total
+
+
+def _add_bills_pot(b: _Builder, start: datetime, now: datetime) -> None:
+    """Money set aside after payday pays the energy bill: Monzo moves it from the pot
+    to the account, then the direct debit leaves the account tagged with the pot."""
+    for at in _months(start, now, 25, 7):
+        b.pot(at, -8_000, BILLS_POT_ID)
+    bills = [
+        r
+        for r in b.rows
+        if r["metadata"].get("bacs_direct_debit_instruction_id") == "mandate_demo_octopus"
+    ]
+    for bill in sorted(bills, key=lambda r: r["created"]):
+        at = datetime.fromisoformat(bill["created"])
+        if _pot_balance(b, BILLS_POT_ID, at) >= -bill["amount"]:
+            b.pot(at - timedelta(minutes=30), -bill["amount"], BILLS_POT_ID, "committed_spending")
+            bill["metadata"]["bills_pot_id"] = BILLS_POT_ID
+
+
+def _add_weekend_pot(
+    b: _Builder, start: datetime, now: datetime, by_name: dict[str, Merchant]
+) -> None:
+    """A monthly top-up, spent on weekends with the pot's own virtual card. Those card
+    payments are only on the pot's ledger, never on the current account."""
+    for at in _months(start, now, 2, 10):
+        b.pot(at, -12_000, WEEKEND_POT_ID)
+    day = start + timedelta(days=(5 - start.weekday()) % 7)  # the first Saturday
+    while day < now:
+        if b.rng.random() < 0.6:
+            m = by_name[b.rng.choice(["Dishoom", "Vue Cinemas", "Deliveroo"])]
+            at = _random_time(b.rng, day)
+            amount = b.rng.randint(m.low, m.high)
+            if _pot_balance(b, WEEKEND_POT_ID, at) >= amount:
+                tx = b.card(m, at, amount)
+                tx["account_id"] = POT_LEDGERS[WEEKEND_POT_ID]
+                tx["virtual_card"] = {"pot_id": WEEKEND_POT_ID}
+        day += timedelta(days=7)
+
+
+def _add_flex(b: _Builder, now: datetime, by_name: dict[str, Merchant]) -> None:
+    """Bigger online orders go on Flex, repaid in full on the 15th of the next month.
+    A repayment leaves the current account and arrives on Flex: one move, two rows."""
+    opened = (now - timedelta(days=FLEX_DAYS)).replace(hour=0, minute=0, second=0, microsecond=0)
+    owed = 0
+    day = opened
+    while day < now:
+        if day.day == 15 and owed:
+            ledger = b.ledger_id()
+            at = day + timedelta(hours=9)
+            for account_id, amount in ((ACCOUNT_ID, -owed), (FLEX_ACCOUNT_ID, owed)):
+                tx = b.transfer(at, amount, "Flex", "transfers", "monzo_flex", True)
+                tx["account_id"] = account_id
+                tx["description"] = "Flex"
+                tx["metadata"].update(
+                    {"flex_transaction_type": "repayment", "ledger_insertion_id": ledger}
+                )
+            owed = 0
+        if b.rng.random() < 0.05:
+            m = by_name[b.rng.choice(["Amazon", "Uniqlo"])]
+            amount = b.rng.randint(4_000, 18_000)
+            tx = b.card(m, _random_time(b.rng, day), amount)
+            tx["account_id"] = FLEX_ACCOUNT_ID
+            owed += amount
+        day += timedelta(days=1)
+
+
+def _mirror_pot_transfers(b: _Builder) -> None:
+    """Put each open pot's side of its transfers on the pot's own ledger. The
+    account's side names the ledger, as Monzo's does, and both share an id."""
+    for r in list(b.rows):
+        pot_id = r["metadata"].get("pot_id")
+        if r["account_id"] != ACCOUNT_ID or r["scheme"] != "uk_retail_pot":
+            continue
+        if pot_id not in POT_LEDGERS:
+            continue  # the closed pot: older transfers often don't name a ledger
+        ledger = b.ledger_id()
+        r["metadata"].update({"pot_account_id": POT_LEDGERS[pot_id], "ledger_insertion_id": ledger})
+        mirror = b.pot(datetime.fromisoformat(r["created"]), -r["amount"], pot_id)
+        mirror["account_id"] = POT_LEDGERS[pot_id]
+        mirror["metadata"] = dict(r["metadata"])
+        mirror["settled"], mirror["updated"] = r["settled"], r["updated"]
+
+
+def _add_interest(b: _Builder, start: datetime, now: datetime) -> None:
+    """The savings pot pays 4% a year, monthly, on its own ledger."""
+    for at in _months(start, now, 1, 6):
+        interest = round(_pot_balance(b, POT_ID, at) * 0.04 / 12)
+        if interest > 0:
+            tx = b._base(at, interest, "Interest", "savings", "pot-savings")
+            tx["account_id"] = POT_LEDGERS[POT_ID]
+            tx["metadata"] = {"pot_id": POT_ID, "ledger_insertion_id": b.ledger_id()}
+            b._add(tx)
 
 
 def _pending_view(tx: dict[str, Any], as_of: datetime) -> dict[str, Any]:
@@ -317,13 +468,15 @@ def _pending_view(tx: dict[str, Any], as_of: datetime) -> dict[str, Any]:
     return pending
 
 
-def _write_transactions(writer: RawWriter, rows: list[dict], since: str, at: datetime) -> None:
-    window = [r for r in rows if r["created"] > since]
+def _write_transactions(
+    writer: RawWriter, account_id: str, rows: list[dict], since: str, at: datetime
+) -> None:
+    window = [r for r in rows if r["account_id"] == account_id and r["created"] > since]
     for i in range(0, max(len(window), 1), PAGE_LIMIT):
         page = window[i : i + PAGE_LIMIT]
         cursor = since if i == 0 else window[i - 1]["id"]
         params = {
-            "account_id": ACCOUNT_ID,
+            "account_id": account_id,
             "expand[]": "merchant",
             "limit": str(PAGE_LIMIT),
             "since": cursor,
@@ -331,8 +484,10 @@ def _write_transactions(writer: RawWriter, rows: list[dict], since: str, at: dat
         writer.write("transactions", params, {"transactions": page}, fetched_at=at)
 
 
-def _balance(rows: list[dict]) -> int:
-    return sum(r["amount"] for r in rows if not r.get("decline_reason"))
+def _balance(rows: list[dict], account_id: str) -> int:
+    return sum(
+        r["amount"] for r in rows if r["account_id"] == account_id and not r.get("decline_reason")
+    )
 
 
 def write_demo(store: Store, now: datetime | None = None) -> dict[str, int]:
@@ -347,19 +502,27 @@ def write_demo(store: Store, now: datetime | None = None) -> dict[str, int]:
         "currency": "GBP",
         "country_code": "GB",
         "owners": [{"user_id": USER_ID, "preferred_name": "Demo"}],
+        "is_flex": False,
     }
+    flex = dict(
+        account,
+        id=FLEX_ACCOUNT_ID,
+        type="uk_monzo_flex",
+        product_type="flex",
+        is_flex=True,
+        created=iso(now - timedelta(days=FLEX_DAYS + 1)),
+    )
+    ledgers = [ACCOUNT_ID, FLEX_ACCOUNT_ID, *POT_LEDGERS.values()]
 
     backfill_at = now - timedelta(days=3)
     for at, since in ((backfill_at, account["created"]), (now, iso(now - timedelta(days=14)))):
         visible = [_pending_view(r, at) for r in rows if r["created"] <= iso(at)]
         with RawWriter(store, new_run_id(at)) as writer:
-            writer.write("accounts", {"account_type": "uk_retail"}, {"accounts": [account]}, at)
-            _write_transactions(writer, visible, since, at)
-            balance = _balance(visible)
-            pots_at = {
-                pot_id: -sum(r["amount"] for r in visible if r["metadata"].get("pot_id") == pot_id)
-                for pot_id in (POT_ID, HOLIDAY_POT_ID)
-            }
+            writer.write("accounts", {}, {"accounts": [account, flex]}, at)
+            for ledger in ledgers:
+                _write_transactions(writer, ledger, visible, since, at)
+            balance = _balance(visible, ACCOUNT_ID)
+            pots_at = {pot_id: _balance(visible, ledger) for pot_id, ledger in POT_LEDGERS.items()}
             writer.write(
                 "balance",
                 {"account_id": ACCOUNT_ID},
@@ -384,6 +547,7 @@ def write_demo(store: Store, now: datetime | None = None) -> dict[str, int]:
                             "currency": "GBP",
                             "type": "flexible_savings",  # an Instant Access savings pot
                             "available_for_bills": False,
+                            "has_virtual_cards": False,
                             "created": rows[0]["created"],
                             "updated": iso(at),
                             "deleted": False,
@@ -396,7 +560,9 @@ def write_demo(store: Store, now: datetime | None = None) -> dict[str, int]:
                             "goal_amount": 150_000,
                             "currency": "GBP",
                             "type": "default",
-                            "available_for_bills": False,
+                            # Monzo sets this on most regular pots, bills pot or not.
+                            "available_for_bills": True,
+                            "has_virtual_cards": False,
                             "created": rows[0]["created"],
                             "updated": iso(at),
                             "deleted": False,
@@ -412,6 +578,32 @@ def write_demo(store: Store, now: datetime | None = None) -> dict[str, int]:
                             "created": rows[0]["created"],
                             "updated": rows[0]["created"],
                             "deleted": True,
+                        },
+                        {
+                            "id": WEEKEND_POT_ID,
+                            "name": "Weekends",
+                            "style": "cinema",
+                            "balance": pots_at[WEEKEND_POT_ID],
+                            "currency": "GBP",
+                            "type": "default",
+                            "available_for_bills": True,
+                            "has_virtual_cards": True,
+                            "created": rows[0]["created"],
+                            "updated": iso(at),
+                            "deleted": False,
+                        },
+                        {
+                            "id": BILLS_POT_ID,
+                            "name": "Bills",
+                            "style": "bills",
+                            "balance": pots_at[BILLS_POT_ID],
+                            "currency": "GBP",
+                            "type": "default",
+                            "available_for_bills": True,
+                            "has_virtual_cards": False,
+                            "created": rows[0]["created"],
+                            "updated": iso(at),
+                            "deleted": False,
                         },
                     ]
                 },
