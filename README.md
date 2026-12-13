@@ -202,7 +202,7 @@ tools cover the overview, balances and pots, balance history, a transaction sear
 spending by payee and category, regular payments, habits, trips and food spending.
 
 - **Read-only.** Every tool runs a fixed, parameterised query, and none takes SQL. The
-  warehouse behind it is a read-only share.
+  warehouse behind it is a copy of the published file, opened read-only.
 - **Bounded.** Transaction search defaults to the last 90 days and returns 25 rows a
   page (at most 100), with totals over every match, so an agent pages instead of pulling
   all history.

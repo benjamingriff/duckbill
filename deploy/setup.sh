@@ -271,22 +271,29 @@ print(json.dumps({**policy, "rules": rules}))' "$policy")
 need_secret() { [[ -n "${!1:-}" ]] || ask_secret "$1" "$2"; }
 set_railway() { railway_ variable set --service duckbill --skip-deploys "$@" >/dev/null; }
 # web_key_to_railway gives Railway a new access key for the web app's IAM user
-# (it can only read the published warehouse file), with the file's location,
-# then deletes the user's older keys. The secret goes over stdin and isn't saved.
+# (it can only read the published warehouse file), with the file's location.
+# Keys Railway no longer holds are left over from an earlier run, so they're
+# deleted first; the one it holds stays, as the running deploy may still use it,
+# until the next run. The secret goes over stdin and isn't saved here.
 web_key_to_railway() {
-  local user old key id
+  local user uri in_use id key
   user=$(stack_output WebReaderUserName)
-  old=$(aws_ iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)
-  if [[ -n "$old" ]]; then
-    confirm "Replace $user's access key ($old)? Railway gets the new one." || return 0
-  fi
+  uri=$(stack_output PublishedUri)
+  [[ "$uri" == s3://* ]] || { warn "the stack has no PublishedUri output: deploy it first"; exit 1; }
+  in_use=$(railway_ variable list --service duckbill --kv 2>/dev/null | sed -n 's/^AWS_ACCESS_KEY_ID=//p' || true)
+  for id in $(aws_ iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
+    [[ "$id" == "$in_use" ]] || aws_ iam delete-access-key --user-name "$user" --access-key-id "$id"
+  done
   key=$(aws_ iam create-access-key --user-name "$user" \
     --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text)
-  set_railway "AWS_ACCESS_KEY_ID=${key%%[[:space:]]*}" "AWS_REGION=$AWS_DEFAULT_REGION" \
-    "DUCKBILL_WAREHOUSE=$(stack_output PublishedUri)"
-  printf '%s' "${key##*[[:space:]]}" | set_railway AWS_SECRET_ACCESS_KEY --stdin
+  if ! { set_railway "AWS_ACCESS_KEY_ID=${key%%[[:space:]]*}" "AWS_REGION=$AWS_DEFAULT_REGION" \
+      "DUCKBILL_WAREHOUSE=$uri" \
+      && printf '%s' "${key##*[[:space:]]}" | set_railway AWS_SECRET_ACCESS_KEY --stdin; }; then
+    aws_ iam delete-access-key --user-name "$user" --access-key-id "${key%%[[:space:]]*}"
+    warn "couldn't set the Railway variables, so the new key is deleted again"
+    exit 1
+  fi
   unset key
-  for id in $old; do aws_ iam delete-access-key --user-name "$user" --access-key-id "$id"; done
   printf '  %s✓ set%s a new access key for %s and the warehouse location on Railway\n' "$GREEN" "$RESET" "$user"
 }
 # clerk_get PATH calls the Clerk Backend API with the secret key (via stdin, not argv).
