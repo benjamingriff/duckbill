@@ -28,28 +28,28 @@ const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 export const PARAMETERS = {
   monzoToken: "/duckbill/monzo-token", // read and rewritten by ingest only
   monzoClient: "/duckbill/monzo-client", // {"client_id", "client_secret"}
-  motherduckToken: "/duckbill/motherduck-token", // writer service account
 } as const;
 
 // Every named resource starts with this, so the account reads as one app.
 const PREFIX = "duckbill";
 // The GitHub deploy role (github.ts) may start this one after a deploy.
 export const DBT_FUNCTION_NAME = `${PREFIX}-dbt`;
+// The one object in the published bucket: the latest green build, which the web app reads.
+const PUBLISHED_KEY = "warehouse.duckdb";
 // Monthly AWS spend in USD above which you're emailed (see the Budget below).
 const MONTHLY_BUDGET_USD = 5;
 
 export interface DuckbillStackProps extends StackProps {
   // Where failure alarms are emailed. AWS sends a confirmation email first.
   alertEmail: string;
-  // MotherDuck database the dbt function publishes into.
-  motherduckDatabase?: string;
 }
 
 /**
  * Everything duckbill runs in AWS: the raw bucket, the daily ingest function
- * (the only holder of the Monzo token), the dbt function that publishes to
- * MotherDuck, failure alarms and a monthly budget. The web app runs elsewhere
- * (Railway), and GitHub deploys through the role in github.ts.
+ * (the only holder of the Monzo token), the dbt function that publishes the
+ * warehouse as one DuckDB file, the user the web app reads that file as,
+ * failure alarms and a monthly budget. The web app runs elsewhere (Railway),
+ * and GitHub deploys through the role in github.ts.
  */
 export class DuckbillStack extends Stack {
   constructor(scope: Construct, id: string, props: DuckbillStackProps) {
@@ -68,6 +68,17 @@ export class DuckbillStack extends Stack {
       lifecycleRules: [{ noncurrentVersionExpiration: Duration.days(90) }],
     });
     const storageUri = `s3://${bucket.bucketName}`;
+
+    // The latest green build as one DuckDB file. It's rebuilt from raw on every
+    // run, so it isn't versioned, and it lives apart from raw so the web app's
+    // key can read it with no route to raw.
+    const published = new s3.Bucket(this, "Published", {
+      bucketName: `${PREFIX}-published-${this.account}-${this.region}`,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+    });
+    const publishedUri = `s3://${published.bucketName}/${PUBLISHED_KEY}`;
 
     const image = (cmd: string) =>
       lambda.DockerImageCode.fromImageAsset(repoRoot, {
@@ -98,7 +109,7 @@ export class DuckbillStack extends Stack {
     const dbt = new lambda.DockerImageFunction(this, "Dbt", {
       functionName: dbtName,
       role: role("Dbt", dbtName),
-      description: "dbt build from raw in S3, publish to MotherDuck",
+      description: "dbt build from raw in S3, publish the warehouse file",
       code: image("duckbill_ingest.aws.dbt_handler"),
       architecture: lambda.Architecture.X86_64,
       memorySize: 2048,
@@ -111,17 +122,17 @@ export class DuckbillStack extends Stack {
       logGroup: logGroup("Dbt", dbtName),
       environment: {
         DUCKBILL_STORAGE_URI: storageUri,
-        DUCKBILL_PUBLISH_TO: `md:${props.motherduckDatabase ?? "duckbill"}`,
-        DUCKBILL_MOTHERDUCK_TOKEN_PARAMETER: PARAMETERS.motherduckToken,
+        DUCKBILL_PUBLISH_TO: publishedUri,
       },
     });
     bucket.grantRead(dbt);
-    dbt.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["ssm:GetParameter"],
-        resources: [parameterArn(PARAMETERS.motherduckToken)],
-      }),
-    );
+    // Read too: publishing checks the current file's row count and ETag first.
+    published.grantReadWrite(dbt, PUBLISHED_KEY);
+
+    // The web app (Railway) downloads the published file as this user. Its
+    // access key is made by hand (deploy/setup.sh) and goes straight to Railway.
+    const webReader = new iam.User(this, "WebReader", { userName: `${PREFIX}-web` });
+    published.grantRead(webReader, PUBLISHED_KEY);
 
     // No reserved concurrency: reserving any needs an account limit of at least
     // 100 + the reservation, and new accounts often start at 10. The daily
@@ -195,7 +206,7 @@ export class DuckbillStack extends Stack {
       "DbtFailed",
       "dbt-failed",
       dbt.metricErrors(daily),
-      "dbt build or MotherDuck publish failed.",
+      "dbt build or warehouse publish failed.",
     );
     new cloudwatch.Alarm(this, "IngestDidNotRun", {
       alarmName: `${PREFIX}-ingest-did-not-run`,
@@ -233,5 +244,7 @@ export class DuckbillStack extends Stack {
     new CfnOutput(this, "BucketName", { value: bucket.bucketName });
     new CfnOutput(this, "IngestFunctionName", { value: ingest.functionName });
     new CfnOutput(this, "DbtFunctionName", { value: dbt.functionName });
+    new CfnOutput(this, "PublishedUri", { value: publishedUri });
+    new CfnOutput(this, "WebReaderUserName", { value: webReader.userName });
   }
 }
