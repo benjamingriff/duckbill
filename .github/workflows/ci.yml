@@ -1,7 +1,7 @@
 # The checks every PR must pass before it merges (the main ruleset requires both
 # jobs), and every push to main must pass before Railway deploys it (Wait for
 # CI, `checkSuites` in .railway/railway.ts). `pnpm check` runs the same checks
-# locally. Nothing here can reach AWS, Monzo or MotherDuck: the data checks use
+# locally. Nothing here can reach AWS or Monzo: the data checks use
 # synthetic demo data, so logs on this public repo never hold real numbers.
 name: CI
 

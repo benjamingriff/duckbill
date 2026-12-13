@@ -200,7 +200,7 @@ finish() {
 
 run_wizard() {
 
-TOTAL_STAGES=16
+TOTAL_STAGES=13
 
 # Run from the repo root so .env, data/ and deploy/ resolve.
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -269,17 +269,40 @@ print(json.dumps({**policy, "rules": rules}))' "$policy")
 }
 # need VAR "prompt": ask for a secret again if this run doesn't have it yet.
 need_secret() { [[ -n "${!1:-}" ]] || ask_secret "$1" "$2"; }
-md() { motherduck_token="$1" uv run --frozen python deploy/motherduck.py "${@:2}"; }
-# ask_md_token VAR ACCOUNT "prompt" asks until the token signs in as ACCOUNT, so
-# a bad paste fails here, not stages later.
-ask_md_token() {
-  local who
-  while :; do
-    ask_secret "$1" "$3"
-    who=$(md "${!1}" whoami 2>/dev/null | tail -n1) && [[ "$who" == "$2" ]] && return 0
-    warn "that token doesn't sign in as $2${who:+ (it signs in as $who)}. Copy it again with the copy button."
-    printf -v "$1" '%s' ""
-  done
+set_railway() { railway_ variable set --service duckbill --skip-deploys "$@" >/dev/null; }
+# web_key_to_railway gives Railway a new access key for the web app's IAM user
+# (it can only read the published warehouse file), with the file's location.
+# It never deletes a key the running deploy might use: older keys stay, and it
+# prints how to delete them once the new deploy is live. The secret goes over
+# stdin and isn't saved here.
+web_key_to_railway() {
+  local user uri old key
+  user=$(stack_output WebReaderUserName)
+  uri=$(stack_output PublishedUri)
+  [[ "$uri" == s3://* ]] || { warn "the stack has no PublishedUri output: deploy it first"; exit 1; }
+  old=$(aws_ iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)
+  if [[ "$(wc -w <<<"$old" | tr -d ' ')" -ge 2 ]]; then
+    warn "$user already has two access keys ($old), the most IAM allows."
+    note "Wait until Railway's latest deploy is live (an earlier run may have set a key"
+    note "without deploying it), then delete the key its AWS_ACCESS_KEY_ID doesn't name:"
+    note "  aws iam delete-access-key --user-name $user --access-key-id <id> --profile $AWS_PROFILE"
+    exit 1
+  fi
+  key=$(aws_ iam create-access-key --user-name "$user" \
+    --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text)
+  if ! { set_railway "AWS_ACCESS_KEY_ID=${key%%[[:space:]]*}" "AWS_REGION=$AWS_DEFAULT_REGION" \
+      "DUCKBILL_WAREHOUSE=$uri" \
+      && printf '%s' "${key##*[[:space:]]}" | set_railway AWS_SECRET_ACCESS_KEY --stdin; }; then
+    aws_ iam delete-access-key --user-name "$user" --access-key-id "${key%%[[:space:]]*}"
+    warn "couldn't set the Railway variables, so the new key is deleted again"
+    exit 1
+  fi
+  unset key
+  printf '  %s✓ set%s a new access key for %s and the warehouse location on Railway\n' "$GREEN" "$RESET" "$user"
+  if [[ -n "$old" ]]; then
+    SKIPPED+=("delete $user's old key $old once Railway's new deploy is live: aws iam delete-access-key --user-name $user --access-key-id $old --profile $AWS_PROFILE")
+    note "The old key $old still works; the summary at the end says how to delete it."
+  fi
 }
 # clerk_get PATH calls the Clerk Backend API with the secret key (via stdin, not argv).
 clerk_get() {
@@ -333,7 +356,8 @@ write_env AWS_DEFAULT_REGION "$AWS_DEFAULT_REGION"
 # ──────────────────────────────────────────────────────────────────────────
 stage "Deploy the AWS stack"
 say "This creates the raw S3 bucket, the daily ingest and dbt Lambda functions,"
-say "a 05:00 UTC schedule and failure alarms (deploy/cdk/lib/stack.ts)."
+say "the bucket dbt publishes the warehouse file to, a read-only user for the web"
+say "app, a 05:00 UTC schedule and failure alarms (deploy/cdk/lib/stack.ts)."
 note "It costs pennies a month: Lambda and SSM stay inside the free tier."
 ask DUCKBILL_ALERT_EMAIL "Email address for failure alarms:"
 write_env DUCKBILL_ALERT_EMAIL "$DUCKBILL_ALERT_EMAIL"
@@ -359,7 +383,7 @@ MONZO_CLIENT_ID=$(_existing MONZO_CLIENT_ID || true)
 MONZO_CLIENT_SECRET=$(_existing MONZO_CLIENT_SECRET || true)
 [[ -n "$MONZO_CLIENT_ID" ]] || ask MONZO_CLIENT_ID "Monzo client ID (oauth2client_…):"
 [[ -n "$MONZO_CLIENT_SECRET" ]] || ask_secret MONZO_CLIENT_SECRET "Monzo client secret:"
-export MONZO_CLIENT_ID MONZO_CLIENT_SECRET  # for 'duckbill login' in stage 10
+export MONZO_CLIENT_ID MONZO_CLIENT_SECRET  # for 'duckbill login' in stage 7
 client_json=$(MONZO_CLIENT_ID="$MONZO_CLIENT_ID" MONZO_CLIENT_SECRET="$MONZO_CLIENT_SECRET" python3 -c \
   'import json, os; print(json.dumps({"client_id": os.environ["MONZO_CLIENT_ID"], "client_secret": os.environ["MONZO_CLIENT_SECRET"]}))')
 put_secure /duckbill/monzo-client "$client_json"
@@ -391,7 +415,7 @@ if $has_timer || $has_service; then
   fi
 fi
 say "Raw files are your only copy of history older than Monzo's 90 days."
-say "They go to s3://$BUCKET/raw (versioned). The local copy stays until stage 16."
+say "They go to s3://$BUCKET/raw (versioned). The local copy stays until stage 13."
 say "Local raw files: $(local_raw_count)"
 if [[ "$(local_raw_count)" -gt 0 ]] && confirm "Upload raw files and sync state to S3?"; then
   aws_ s3 sync --only-show-errors data/raw "s3://$BUCKET/raw"
@@ -434,46 +458,9 @@ note "Don't run 'duckbill sync' locally: the daily function owns the token."
 pause
 
 # ──────────────────────────────────────────────────────────────────────────
-stage "MotherDuck account (EU)"
-open_url "https://app.motherduck.com/"
-step "Sign up or sign in (free Lite plan)."
-step "If you're creating the organization now and are asked for a region, pick"
-step "Europe: Dublin (eu-west-1), or Frankfurt. The region can't be changed later."
-step "Open a new SQL cell, run:  select current_user;  and copy the result."
-ask DUCKBILL_MOTHERDUCK_USER "Your MotherDuck username:"
-write_env DUCKBILL_MOTHERDUCK_USER "$DUCKBILL_MOTHERDUCK_USER"
-
-# ──────────────────────────────────────────────────────────────────────────
-stage "MotherDuck service accounts"
-say "Two accounts: a writer for the dbt function, and a reader for the web app."
-say "The reader owns nothing and sees the warehouse only through a read-only share."
-step "In MotherDuck: Settings → Service Accounts → Create service account."
-step "Username: duckbill_writer → Create service account."
-step "Click duckbill_writer → Create token → name 'lambda', type Read/Write → Create, copy it."
-ask_md_token MD_WRITER_TOKEN duckbill_writer "Paste the duckbill_writer token:"
-put_secure /duckbill/motherduck-token "$MD_WRITER_TOKEN"
-step "Create another service account: duckbill_reader."
-step "Click duckbill_reader → Create token → name 'railway', type Read/Write → Create, copy it."
-note "Read/Write because read-scaling tokens can't attach shares; the share itself is read-only."
-ask_md_token MD_READER_TOKEN duckbill_reader "Paste the duckbill_reader token:"
-note "Neither token is saved on this machine: the writer's is in SSM, the reader's goes to Railway."
-
-# ──────────────────────────────────────────────────────────────────────────
-stage "MotherDuck share"
-say "As duckbill_writer: create the duckbill database and a hidden, read-only,"
-say "auto-updating share of it for duckbill_reader and you."
-need_secret MD_WRITER_TOKEN "Paste the duckbill_writer token again:"
-share_url=$(md "$MD_WRITER_TOKEN" share --grant duckbill_reader --grant "$DUCKBILL_MOTHERDUCK_USER" | tail -n1)
-[[ "$share_url" == md:_share/* ]] || { warn "unexpected output: $share_url"; exit 1; }
-write_env DUCKBILL_MOTHERDUCK_SHARE "$share_url"
-step "To browse it in the MotherDuck UI as yourself, run once in a SQL cell:"
-say "    ATTACH '$share_url' AS duckbill;"
-pause
-
-# ──────────────────────────────────────────────────────────────────────────
 stage "First cloud run"
 say "Running the ingest function now. It syncs Monzo into S3, then starts dbt,"
-say "which builds and publishes to MotherDuck."
+say "which builds and publishes the warehouse file to S3."
 started=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
 out=$(mktemp)
 for attempt in 1 2; do
@@ -494,11 +481,16 @@ if [[ "$(cat "$out.err")" != "None" ]]; then
 fi
 say "ingest: $(head -c 300 "$out")"
 rm -f "$out" "$out.err"
-need_secret MD_READER_TOKEN "Paste the duckbill_reader token again:"
-step "Waiting for dbt to publish (up to ~12 minutes; the share can lag 5)..."
+PUBLISHED_URI=$(stack_output PublishedUri)
+published_bucket=${PUBLISHED_URI#s3://}; published_bucket=${published_bucket%%/*}
+step "Waiting for dbt to publish (up to ~12 minutes)..."
 published=false
 for _ in $(seq 1 24); do
-  if md "$MD_READER_TOKEN" check --share "$DUCKBILL_MOTHERDUCK_SHARE" --since "$started"; then
+  # ISO 8601 UTC times on both sides, so they compare as strings.
+  modified=$(aws_ s3api head-object --bucket "$published_bucket" --key "${PUBLISHED_URI##*/}" \
+    --query LastModified --output text 2>/dev/null || true)
+  if [[ -n "$modified" && ! "$modified" < "$started" ]]; then
+    say "published $PUBLISHED_URI at $modified"
     published=true; break
   fi
   sleep 30
@@ -569,19 +561,16 @@ else
   fi
 fi
 write_env DUCKBILL_RAILWAY_DOMAIN "$RAILWAY_DOMAIN"
-note "The first deploy will fail its health check until stage 14 sets Clerk up: expected."
+note "The first deploy will fail its health check until stage 11 sets Clerk up: expected."
 
 # ──────────────────────────────────────────────────────────────────────────
 stage "Railway variables"
-need_secret MD_READER_TOKEN "Paste the duckbill_reader token again:"
 need_secret CLERK_SECRET_KEY "Paste the Clerk secret key again:"
 OWNER=$(_existing DUCKBILL_OWNER_USER_ID || true)
-set_railway() { railway_ variable set --service duckbill --skip-deploys "$@" >/dev/null; }
 set_railway PORT=8080 \
   "DUCKBILL_ALLOWED_HOSTS=$RAILWAY_DOMAIN" \
-  "DUCKBILL_WAREHOUSE=$DUCKBILL_MOTHERDUCK_SHARE" \
   "CLERK_PUBLISHABLE_KEY=$CLERK_PUBLISHABLE_KEY"
-printf '%s' "$MD_READER_TOKEN" | set_railway MOTHERDUCK_TOKEN --stdin
+web_key_to_railway
 printf '%s' "$CLERK_SECRET_KEY" | set_railway CLERK_SECRET_KEY --stdin
 # Until you've signed in once nobody is the owner, so every API call gets a 403.
 railway_ variable set --service duckbill "DUCKBILL_OWNER_USER_ID=${OWNER:-pending}" >/dev/null

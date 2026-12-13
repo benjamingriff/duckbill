@@ -24,6 +24,24 @@ test("serves cached results until the build id changes", async () => {
   assert.equal(await load(), 2);
 });
 
+test("requests during a check wait for it, so they all see the new build", async () => {
+  let build = "b1";
+  let clock = 0;
+  let loads = 0;
+  const cache = buildCache({
+    checkEveryMs: 60_000,
+    now: () => clock,
+    // Slow, like downloading a new published file.
+    currentBuildId: () => new Promise((resolve) => setTimeout(() => resolve(build), 10)),
+  });
+  const load = () => cache.get("q", async () => ++loads);
+  await load();
+  build = "b2";
+  clock = 60_000;
+  // Two of one page's parallel queries: neither may get the old build's result.
+  assert.deepEqual(await Promise.all([load(), load()]), [2, 2]);
+});
+
 test("checks the build id at most once per interval", async () => {
   const { state, load } = setup(600_000);
   await load();

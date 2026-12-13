@@ -42,6 +42,7 @@ You don't need Monzo credentials to try it:
 uv sync && pnpm install
 pnpm demo          # writes ~2 years of synthetic Monzo-shaped raw data to ./data-demo and runs dbt
 pnpm dev:demo      # API on :8787, dashboard on http://localhost:5173
+pnpm explore:demo  # browse every layer's tables in DuckDB's UI on http://localhost:4213
 ```
 
 ## Development
@@ -141,22 +142,22 @@ duckbill can run entirely in the cloud and keep itself up to date:
 ```
 EventBridge (05:00 UTC) ─► Lambda: ingest ── Monzo token ⇄ SSM
                              │  raw → S3 (versioned)
-                             └─► Lambda: dbt ── build + tests in /tmp ─► MotherDuck (gold, silver)
-Railway: Hono API + dashboard + /mcp ── Clerk, owner only ── read-only share ─┘
+                             └─► Lambda: dbt ── build + tests in /tmp ─► warehouse.duckdb in S3
+Railway: Hono API + dashboard + /mcp ── Clerk, owner only ── downloads it when it changes ─┘
 ```
 
 - **AWS** (`deploy/cdk`, `deploy/lambda`): the ingest function is the only thing that can
-  read or refresh the Monzo token. The dbt function rebuilds from raw and publishes to
-  MotherDuck only when the build and tests pass and `silver_transactions` hasn't lost
-  rows. Failures, a sync that hasn't run for two days, or a month's AWS spend passing
-  $5 email you.
-- **MotherDuck** (free Lite plan): a writer service account owns the `duckbill`
-  database; a reader service account sees it through a read-only share. You can attach
-  the share in the MotherDuck UI to explore your data.
-- **Railway** (`deploy/railway`, `.railway/railway.ts`): one Node service. The API caches results
-  until a new build is published (`gold_build_info`), and only the Clerk user in
-  `DUCKBILL_OWNER_USER_ID` gets data. Served on a non-local hostname without Clerk
-  configured, the server refuses to start.
+  read or refresh the Monzo token. The dbt function rebuilds from raw and, only when
+  the build and tests pass and `silver_transactions` hasn't lost rows, publishes the
+  `ref`, `silver`, `enrich` and `gold` tables as one DuckDB file to its own bucket.
+  Failures, a sync that hasn't run for two days, or a month's AWS spend passing $5
+  email you.
+- **Railway** (`deploy/railway`, `.railway/railway.ts`): one Node service. The API checks
+  the published file's ETag at most once a minute, downloads it when it changes, and
+  queries it locally. It reads as the `duckbill-web` IAM user, which can read that one
+  file and nothing else. Results are cached until a new build is published
+  (`gold_build_info`), and only the Clerk user in `DUCKBILL_OWNER_USER_ID` gets data.
+  Served on a non-local hostname without Clerk configured, the server refuses to start.
 
 To deploy, run the wizards from the repo root. The first walks through each account,
 writes the non-secret values to `.env`, puts secrets straight into SSM or Railway, and
@@ -183,6 +184,8 @@ Afterwards:
   Deploy AWS. If the change drops transactions on purpose, tick `allow_shrink`;
   otherwise the publish refuses a build with fewer rows in `silver_transactions` than
   the dashboard has.
+- **Exploring your data**: `pnpm explore` downloads the published warehouse with the
+  AWS profile in `.env` into `data/published/` and opens it in DuckDB's UI, read-only.
 
 - **Railway settings** (build, health check, restart policy): edit `.railway/railway.ts`,
   then run `railway config plan` and `railway config apply` from the repo root. Railway
@@ -199,7 +202,7 @@ tools cover the overview, balances and pots, balance history, a transaction sear
 spending by payee and category, regular payments, habits, trips and food spending.
 
 - **Read-only.** Every tool runs a fixed, parameterised query, and none takes SQL. The
-  warehouse behind it is a read-only share.
+  warehouse behind it is a copy of the published file, opened read-only.
 - **Bounded.** Transaction search defaults to the last 90 days and returns 25 rows a
   page (at most 100), with totals over every match, so an agent pages instead of pulling
   all history.

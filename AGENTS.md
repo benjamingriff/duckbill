@@ -5,7 +5,7 @@ duckbill holds the owner's real financial data, and this repository is public. T
 - **The raw archive** (`raw/` in the S3 bucket). It is the only copy of transaction history older than Monzo's 90 days.
 - **The Monzo token chain** (SSM `/duckbill/monzo-token`). Refresh tokens are single use, so a stray refresh breaks the cloud sync until the owner logs in again.
 
-Everything else (silver, gold, MotherDuck) is rebuilt from raw on every run.
+Everything else (silver, gold, the published warehouse file) is rebuilt from raw on every run.
 
 ## Verify with demo data
 
@@ -17,7 +17,7 @@ Live means anything that reaches real data or a deployed service:
 
 - `duckbill login`, `sync` or `status` with the real `.env`
 - `aws` commands against the account, `cdk deploy`, `aws lambda invoke`
-- `railway` commands, the MotherDuck UI or tokens
+- `railway` commands, `pnpm explore` (it downloads the real warehouse)
 - running the "Deploy AWS" workflow, and the wizards in `deploy/`
 
 Use one only when the owner asks for it in the current request, and name the command before running it. The owner runs the wizards themselves. Merging never deploys AWS: AWS keeps running the last "Deploy AWS" run, while Railway deploys main once CI passes.

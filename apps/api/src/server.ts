@@ -10,7 +10,7 @@ import { buildCache } from "./cache.ts";
 import {
   currentBuildId,
   dataDir,
-  isMotherDuck,
+  isPublished,
   query as uncachedQuery,
   warehouse,
   WarehouseUnavailable,
@@ -64,17 +64,18 @@ if (env.CLERK_SECRET_KEY) {
 }
 
 // Results are cached until a new dbt build is published (see cache.ts). Locally
-// the build id is checked on every request, so a rebuild shows up at once.
+// the build id is checked on every request, so a rebuild shows up at once; the
+// published file is checked (one S3 HEAD request) at most once a minute.
 const cache = buildCache({
   currentBuildId,
-  checkEveryMs: Number(env.DUCKBILL_CACHE_CHECK_SECONDS ?? (isMotherDuck ? 600 : 0)) * 1000,
+  checkEveryMs: Number(env.DUCKBILL_CACHE_CHECK_SECONDS ?? (isPublished ? 60 : 0)) * 1000,
 });
 
 function query<T>(sql: string, params: Record<string, DuckDBValue> = {}): Promise<T[]> {
   return cache.get(sql + JSON.stringify(params), () => uncachedQuery<T>(sql, params));
 }
 
-const api = createApi(query, isMotherDuck ? warehouse : dataDir);
+const api = createApi(query, isPublished ? warehouse : dataDir);
 app.route("/", api);
 mountMcp(app, { api, query, oauth: mcpOAuth });
 

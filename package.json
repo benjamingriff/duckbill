@@ -14,6 +14,8 @@
     "typecheck": "pnpm -r typecheck && pyright",
     "test": "pnpm -r test && uv run --frozen pytest",
     "demo": "uv run duckbill demo",
+    "explore": "scripts/explore.sh published",
+    "explore:demo": "scripts/explore.sh data-demo/warehouse.duckdb",
     "monzo:login": "uv run duckbill login",
     "monzo:sync": "uv run duckbill sync",
     "transform": "uv run duckbill transform"
