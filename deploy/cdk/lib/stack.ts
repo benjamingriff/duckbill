@@ -126,13 +126,28 @@ export class DuckbillStack extends Stack {
       },
     });
     bucket.grantRead(dbt);
-    // Read too: publishing checks the current file's row count and ETag first.
-    published.grantReadWrite(dbt, PUBLISHED_KEY);
+    // Publishing reads the current file's row count and ETag, then replaces it.
+    // ListBucket makes that read say "no file yet" (404) rather than 403 on the
+    // first publish. No delete: the current file is the shrink check's baseline.
+    dbt.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject", "s3:PutObject"],
+        resources: [published.arnForObjects(PUBLISHED_KEY)],
+      }),
+    );
+    dbt.addToRolePolicy(
+      new iam.PolicyStatement({ actions: ["s3:ListBucket"], resources: [published.bucketArn] }),
+    );
 
     // The web app (Railway) downloads the published file as this user. Its
     // access key is made by hand (deploy/setup.sh) and goes straight to Railway.
     const webReader = new iam.User(this, "WebReader", { userName: `${PREFIX}-web` });
-    published.grantRead(webReader, PUBLISHED_KEY);
+    webReader.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [published.arnForObjects(PUBLISHED_KEY)],
+      }),
+    );
 
     // No reserved concurrency: reserving any needs an account limit of at least
     // 100 + the reservation, and new accounts often start at 10. The daily

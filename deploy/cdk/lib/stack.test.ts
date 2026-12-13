@@ -76,19 +76,13 @@ test("the raw bucket keeps its logical ID, so a deploy can't swap in an empty on
 });
 
 test("the web app's user can read the published file and nothing else", () => {
-  const [policy] = Object.values(template.findResources("AWS::IAM::Policy")).filter((p) =>
+  const policies = Object.values(template.findResources("AWS::IAM::Policy")).filter((p) =>
     p.Properties.Users?.some((u: { Ref: string }) => u.Ref.startsWith("WebReader")),
   );
-  const statements = policy!.Properties.PolicyDocument.Statement;
-  assert.ok(
-    statements.every((s: { Action: string | string[] }) =>
-      [s.Action].flat().every((a) => a.startsWith("s3:Get") || a.startsWith("s3:List")),
-    ),
-  );
-  const resources = JSON.stringify(statements.map((s: { Resource: unknown }) => s.Resource));
-  assert.match(resources, /Published/);
-  assert.doesNotMatch(resources, /Raw/);
-  assert.match(resources, /\/warehouse\.duckdb/);
+  const statements = policies.flatMap((p) => p.Properties.PolicyDocument.Statement);
+  assert.equal(statements.length, 1);
+  assert.equal(statements[0].Action, "s3:GetObject");
+  assert.match(JSON.stringify(statements[0].Resource), /Published.*\/warehouse\.duckdb/);
 });
 
 // Changing any of these changes what duckbill costs or how often it touches
