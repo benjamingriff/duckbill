@@ -254,18 +254,21 @@ stack_output() {
 set_railway() { railway_ variable set --service duckbill --skip-deploys "$@" >/dev/null; }
 # web_key_to_railway gives Railway a new access key for the web app's IAM user
 # (it can only read the published warehouse file), with the file's location.
-# Keys Railway no longer holds are left over from an earlier run, so they're
-# deleted first; the one it holds stays, as the running deploy may still use it,
-# until the next run. The secret goes over stdin and isn't saved here.
+# It never deletes a key the running deploy might use: older keys stay, and it
+# prints how to delete them once the new deploy is live. The secret goes over
+# stdin and isn't saved here.
 web_key_to_railway() {
-  local user uri in_use id key
+  local user uri old key
   user=$(stack_output WebReaderUserName)
   uri=$(stack_output PublishedUri)
   [[ "$uri" == s3://* ]] || { warn "the stack has no PublishedUri output: deploy it first"; exit 1; }
-  in_use=$(railway_ variable list --service duckbill --kv 2>/dev/null | sed -n 's/^AWS_ACCESS_KEY_ID=//p' || true)
-  for id in $(aws_ iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
-    [[ "$id" == "$in_use" ]] || aws_ iam delete-access-key --user-name "$user" --access-key-id "$id"
-  done
+  old=$(aws_ iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)
+  if [[ "$(wc -w <<<"$old" | tr -d ' ')" -ge 2 ]]; then
+    warn "$user already has two access keys ($old), the most IAM allows."
+    note "Delete the one Railway's AWS_ACCESS_KEY_ID doesn't name, then re-run:"
+    note "  aws iam delete-access-key --user-name $user --access-key-id <id> --profile $AWS_PROFILE"
+    exit 1
+  fi
   key=$(aws_ iam create-access-key --user-name "$user" \
     --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text)
   if ! { set_railway "AWS_ACCESS_KEY_ID=${key%%[[:space:]]*}" "AWS_REGION=$AWS_DEFAULT_REGION" \
@@ -277,6 +280,10 @@ web_key_to_railway() {
   fi
   unset key
   printf '  %s✓ set%s a new access key for %s and the warehouse location on Railway\n' "$GREEN" "$RESET" "$user"
+  if [[ -n "$old" ]]; then
+    SKIPPED+=("delete $user's old key $old once Railway's new deploy is live: aws iam delete-access-key --user-name $user --access-key-id $old --profile $AWS_PROFILE")
+    note "The old key $old still works; the summary at the end says how to delete it."
+  fi
 }
 # unset_env KEY removes KEY from ENV_FILE, if it's there.
 unset_env() {
