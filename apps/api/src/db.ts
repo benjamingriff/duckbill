@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DuckDBInstance, type DuckDBValue } from "@duckdb/node-api";
+import { publishedWarehouse, s3Store } from "./published.ts";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
@@ -11,45 +13,20 @@ if (existsSync(envFile)) process.loadEnvFile(envFile);
 export const dataDir = resolve(repoRoot, process.env.DUCKBILL_DATA_DIR ?? "./data");
 
 // The database the API reads: a local DuckDB file (default: the data dir's
-// warehouse), a MotherDuck database the token's account owns (`md:duckbill`),
-// or a share URL (`md:_share/duckbill/<id>`), which is how the read-only
-// service account in production sees the warehouse. The MotherDuck token
-// comes from MOTHERDUCK_TOKEN.
+// warehouse), or the file the dbt function publishes to S3
+// (`s3://bucket/warehouse.duckdb`), which is how production reads it. S3
+// credentials come from the AWS SDK's usual environment variables.
 export const warehouse = process.env.DUCKBILL_WAREHOUSE || resolve(dataDir, "warehouse.duckdb");
-export const isMotherDuck = warehouse.startsWith("md:");
-const isShare = warehouse.startsWith("md:_share/");
-const SHARE_ALIAS = "duckbill";
+export const isPublished = warehouse.startsWith("s3://");
 
 export class WarehouseUnavailable extends Error {}
 
-// MotherDuck: one long-lived instance, so the connection and auth handshake
-// happen once rather than per request. A share is (re)attached at connect time,
-// so the alias always points at the configured share URL even though MotherDuck
-// keeps attachments across sessions, and is selected on every connection.
-let remote: Promise<DuckDBInstance> | null = null;
+const published = isPublished
+  ? publishedWarehouse(s3Store(warehouse), resolve(tmpdir(), "duckbill-published"))
+  : null;
 
-async function connectMotherDuck(): Promise<DuckDBInstance> {
-  const instance = await DuckDBInstance.create(isShare ? "md:" : warehouse, {
-    motherduck_token: process.env.MOTHERDUCK_TOKEN ?? "",
-  });
-  if (isShare) {
-    const connection = await instance.connect();
-    try {
-      await connection.run(`detach database if exists ${SHARE_ALIAS}`);
-      await connection.run(`attach '${warehouse.replaceAll("'", "''")}' as ${SHARE_ALIAS}`);
-    } finally {
-      connection.closeSync();
-    }
-  }
-  return instance;
-}
-
-function motherDuck(): Promise<DuckDBInstance> {
-  remote ??= connectMotherDuck().catch((cause: unknown) => {
-    remote = null; // retry on the next request
-    throw new WarehouseUnavailable(`Can't connect to MotherDuck: ${String(cause)}`);
-  });
-  return remote;
+function unavailable(cause: unknown): never {
+  throw new WarehouseUnavailable(`Can't load the published warehouse: ${String(cause)}`);
 }
 
 /**
@@ -73,20 +50,23 @@ export async function query<T>(
   sql: string,
   params: Record<string, DuckDBValue> = {},
 ): Promise<T[]> {
-  const instance = isMotherDuck ? await motherDuck() : await local();
+  const instance = published ? await published.instance().catch(unavailable) : await local();
   const connection = await instance.connect();
   try {
-    if (isShare) await connection.run(`use ${SHARE_ALIAS}`);
     const reader = await connection.runAndReadAll(sql, params);
     return reader.getRowObjectsJS() as T[];
   } finally {
     connection.closeSync();
-    if (!isMotherDuck) instance.closeSync();
+    if (!published) instance.closeSync();
   }
 }
 
-/** The id of the dbt build being served, or null for a warehouse without one. */
+/**
+ * The id of the dbt build being served, or null for a warehouse without one.
+ * For the published file, this is when a new version is downloaded.
+ */
 export async function currentBuildId(): Promise<string | null> {
+  if (published) await published.sync().catch(unavailable);
   try {
     const [row] = await query<{ id: string }>(`select build_id as "id" from gold.gold_build_info`);
     return row?.id ?? null;

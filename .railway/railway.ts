@@ -5,7 +5,7 @@
 //
 // Two things live outside this file, both set by deploy/setup.sh:
 // - Variables. They're unmanaged, so applies never read or write them and the
-//   secrets (MOTHERDUCK_TOKEN, CLERK_SECRET_KEY) never touch the repo.
+//   secrets (AWS_SECRET_ACCESS_KEY, CLERK_SECRET_KEY) never touch the repo.
 // - The generated *.up.railway.app domain, which Railway leaves out of IaC.
 import { defineRailway, github, project, service } from "railway/iac";
 
