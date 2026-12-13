@@ -265,7 +265,8 @@ web_key_to_railway() {
   old=$(aws_ iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)
   if [[ "$(wc -w <<<"$old" | tr -d ' ')" -ge 2 ]]; then
     warn "$user already has two access keys ($old), the most IAM allows."
-    note "Delete the one Railway's AWS_ACCESS_KEY_ID doesn't name, then re-run:"
+    note "Wait until Railway's latest deploy is live (an earlier run may have set a key"
+    note "without deploying it), then delete the key its AWS_ACCESS_KEY_ID doesn't name:"
     note "  aws iam delete-access-key --user-name $user --access-key-id <id> --profile $AWS_PROFILE"
     exit 1
   fi
