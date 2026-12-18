@@ -86,7 +86,7 @@ test("cost-relevant settings only change on purpose", () => {
   });
   template.hasResourceProperties("AWS::Lambda::Function", {
     FunctionName: "duckbill-dbt",
-    MemorySize: 2048,
+    MemorySize: 3008,
     Timeout: 600,
     EphemeralStorage: { Size: 1024 },
   });
