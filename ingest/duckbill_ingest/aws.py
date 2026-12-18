@@ -4,16 +4,16 @@ ingest_handler  Daily, from EventBridge. Syncs Monzo into raw in S3 using the
                 token in SSM, then starts the dbt function asynchronously.
                 It is the only thing in AWS that can read or refresh the token.
 dbt_handler     Builds and tests the warehouse in /tmp from raw in S3, then
-                publishes it to MotherDuck if the build passed and kept every
-                transaction. It has no access to Monzo. Invoke it with
-                {"allow_shrink": true} to publish a build with fewer.
+                publishes it as one DuckDB file in S3 for the web app, if the
+                build passed and kept every transaction. It has no access to
+                Monzo. Invoke it with {"allow_shrink": true} to publish a build
+                with fewer.
 
 Environment (set by the CDK stack in deploy/cdk):
   DUCKBILL_STORAGE_URI, DUCKBILL_TOKEN_PARAMETER   as for the CLI
   DUCKBILL_MONZO_CLIENT_PARAMETER    SSM SecureString {"client_id", "client_secret"}
   DUCKBILL_DBT_FUNCTION              dbt function to start after a sync (ingest)
-  DUCKBILL_PUBLISH_TO                DuckDB database to publish into, e.g. md:duckbill (dbt)
-  DUCKBILL_MOTHERDUCK_TOKEN_PARAMETER  SSM SecureString with the writer token (dbt)
+  DUCKBILL_PUBLISH_TO                s3://bucket/key of the published warehouse file (dbt)
 """
 
 from __future__ import annotations
@@ -98,8 +98,6 @@ def ingest_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
 def dbt_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     _seed_extensions()
-    if os.environ.get("DUCKBILL_MOTHERDUCK_TOKEN_PARAMETER"):
-        os.environ["motherduck_token"] = _secret("DUCKBILL_MOTHERDUCK_TOKEN_PARAMETER")
     settings = load_settings(WORK_DIR)
     Path(WORK_DIR).mkdir(parents=True, exist_ok=True)
     # A fresh warehouse per run: a warm container may still hold the last one.
@@ -114,11 +112,9 @@ def dbt_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     )
     if build.returncode != 0:
         raise RuntimeError(f"dbt build failed (exit {build.returncode}); nothing published")
-    tables = publish(
+    published = publish(
         settings.data_dir / "warehouse.duckdb",
         os.environ["DUCKBILL_PUBLISH_TO"],
-        extension_dir(),
         allow_shrink=event.get("allow_shrink") is True,
     )
-    log.info("published %d tables to %s", len(tables), os.environ["DUCKBILL_PUBLISH_TO"])
-    return {"published": tables, "trigger": event}
+    return {"published": published.tables, "size_bytes": published.size_bytes, "trigger": event}

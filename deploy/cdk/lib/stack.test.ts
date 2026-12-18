@@ -20,7 +20,7 @@ function parametersAllowed(functionId: string, action: string): string[] {
       )!
     ]!.Properties.Role["Fn::GetAtt"][0];
   const policies = Object.values(template.findResources("AWS::IAM::Policy")).filter((p) =>
-    p.Properties.Roles.some((r: { Ref: string }) => r.Ref === roleRef),
+    p.Properties.Roles?.some((r: { Ref: string }) => r.Ref === roleRef),
   );
   return policies
     .flatMap((p) => p.Properties.PolicyDocument.Statement)
@@ -37,7 +37,7 @@ test("only the ingest function can read or rewrite the Monzo token", () => {
     "/duckbill/monzo-client",
     "/duckbill/monzo-token",
   ]);
-  assert.deepEqual(parametersAllowed("Dbt", "ssm:GetParameter"), ["/duckbill/motherduck-token"]);
+  assert.deepEqual(parametersAllowed("Dbt", "ssm:GetParameter"), []);
   assert.deepEqual(parametersAllowed("Dbt", "ssm:PutParameter"), []);
 });
 
@@ -72,7 +72,17 @@ test("the raw bucket keeps its logical ID, so a deploy can't swap in an empty on
   // A new logical ID makes CloudFormation create a new, empty bucket under the
   // same name pattern and orphan the old one (it's retained, not deleted). That
   // would silently cut every run off from history.
-  assert.deepEqual(Object.keys(template.findResources("AWS::S3::Bucket")), ["Raw72517081"]);
+  assert.ok(Object.keys(template.findResources("AWS::S3::Bucket")).includes("Raw72517081"));
+});
+
+test("the web app's user can read the published file and nothing else", () => {
+  const policies = Object.values(template.findResources("AWS::IAM::Policy")).filter((p) =>
+    p.Properties.Users?.some((u: { Ref: string }) => u.Ref.startsWith("WebReader")),
+  );
+  const statements = policies.flatMap((p) => p.Properties.PolicyDocument.Statement);
+  assert.equal(statements.length, 1);
+  assert.equal(statements[0].Action, "s3:GetObject");
+  assert.match(JSON.stringify(statements[0].Resource), /Published.*\/warehouse\.duckdb/);
 });
 
 // Changing any of these changes what duckbill costs or how often it touches
