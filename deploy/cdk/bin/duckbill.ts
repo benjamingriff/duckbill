@@ -5,10 +5,9 @@
 //                   with deploy/github-setup.sh, never from GitHub.
 // Directly: pnpm --filter @duckbill/cdk exec cdk deploy <stack> -c alertEmail=you@example.com
 // Account and region come from your AWS profile (CDK_DEFAULT_ACCOUNT/REGION).
-// Optional context: motherduckDatabase, and for DuckbillGithub
-// githubSubjectPrefix (see GithubDeployStackProps; deploy/github-setup.sh reads
-// it from GitHub) and githubOidcProviderArn (when the account already has
-// GitHub's OIDC provider).
+// Optional context, for DuckbillGithub: githubSubjectPrefix (see
+// GithubDeployStackProps; deploy/github-setup.sh reads it from GitHub) and
+// githubOidcProviderArn (when the account already has GitHub's OIDC provider).
 import { App, DefaultStackSynthesizer } from "aws-cdk-lib";
 import { GithubDeployStack } from "../lib/github.ts";
 import { DBT_FUNCTION_NAME, DuckbillStack } from "../lib/stack.ts";
@@ -26,7 +25,6 @@ new DuckbillStack(app, "Duckbill", {
   // lets deploy/setup.sh's lifecycle rule expire old duckbill images only.
   synthesizer: new DefaultStackSynthesizer({ dockerTagPrefix: "duckbill-" }),
   alertEmail,
-  motherduckDatabase: app.node.tryGetContext("motherduckDatabase"),
 });
 
 new GithubDeployStack(app, "DuckbillGithub", {

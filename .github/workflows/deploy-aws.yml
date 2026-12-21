@@ -59,7 +59,7 @@ jobs:
 
       # Waits for the build (the function's timeout is 10 minutes). The function
       # publishes only if dbt's build and tests pass and no transactions are lost.
-      - name: Rebuild and publish to MotherDuck
+      - name: Rebuild and publish the warehouse
         env:
           ALLOW_SHRINK: ${{ inputs.allow_shrink }}
         run: |
