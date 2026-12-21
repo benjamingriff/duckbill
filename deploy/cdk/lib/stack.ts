@@ -101,7 +101,10 @@ export class DuckbillStack extends Stack {
       description: "dbt build from raw in S3, publish to MotherDuck",
       code: image("duckbill_ingest.aws.dbt_handler"),
       architecture: lambda.Architecture.X86_64,
-      memorySize: 2048,
+      // DuckDB gets 2 GB of this (transform/profiles.yml) and dbt's own process
+      // about 0.5 GB. At 2048 MB the build ran out of memory. 3008 MB is the
+      // most every account allows, and a daily run stays far inside the free tier.
+      memorySize: 3008,
       ephemeralStorageSize: Size.mebibytes(1024),
       timeout: Duration.minutes(10),
       // No reserved concurrency (see Ingest). Two overlapping builds each
